@@ -24,3 +24,6 @@ research_notes/
 
 # local Claude Code settings (machine names and paths)
 .claude/
+
+# caches from other tools run in this folder
+.wrangler/

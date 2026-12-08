@@ -144,3 +144,43 @@ def test_time_estimated_from_opening_to_applying_when_the_timer_missed_it(tmp_pa
     by_id = {r["id"]: r for r in records.postings(conn)["rows"]}
     assert by_id["a"]["minutes"] == 20.0 and by_id["a"]["estimated"] is True
     assert by_id["d"]["minutes"] == 10.0 and by_id["d"]["estimated"] is False
+
+
+def test_the_list_is_sent_best_first_with_its_tail_as_rows(api, monkeypatch):
+    """The dashboard and the extension get the whole running list. Past its first `queue_size` jobs each comes as
+    the row alone (no answers, plan or evidence), and one is sent in full when it is asked for."""
+    call, path = api
+    cfg = {**server.load_config(), "queue_size": 2, "daily_count": 1}
+    monkeypatch.setattr(server, "load_config", lambda: cfg)
+    conn = db.connect(path)
+    listing = {"source": "simplify", "title": "Software Intern", "ats": "greenhouse", "locations": ["Toronto, ON"],
+               "terms": [], "category": "", "sponsorship": "", "degrees": [], "date_posted": 0, "active": True}
+    db.upsert_listings(conn, [{**listing, "id": i, "company": i.upper(), "url": f"https://x/{i}"} for i in "abcde"], False)
+    db.add_to_list(conn, "2026-11-01", ["a", "b", "c", "d"])
+    db.save_form(conn, "b", "greenhouse", "Build tools.", [{"key": "why", "label": "Why us?", "type": "textarea", "required": True}])
+
+    def why(fit):
+        return {"verdict": "good", "stage1": ["+27 posted 4d ago"], "screen_points": 28, "source": {"kind": "posting", "url": ""},
+                "fit": {"coverage": 0.5, "points": ["+15 you have 3/6 of the skills it lists"], "matched": ["Python"], "missing": []},
+                "screen": {"fit": fit, "summary": "Fits.", "requirements": [{"requirement": "Python", "status": "met",
+                                                                             "kind": "required", "evidence": "Built it in Python"}]}}
+
+    db.set_queue(conn, [("c", 90, why(88)), ("a", 80, why(70)), ("b", 70, why(55))])
+    db.set_status(conn, "d", "applied")
+    status, s = call("GET", "/api/state")
+    assert status == 200 and (s["waiting"], s["done"], s["updated"], s["daily_count"]) == (3, 1, False, 1)
+    assert [(j["id"], j["position"], j["status"], bool(j.get("light"))) for j in s["jobs"]] == \
+        [("c", 1, "pending", False), ("a", 2, "pending", False), ("b", 3, "pending", True), ("d", 0, "applied", False)]
+    assert s["jobs"][0]["pick"]["screen"]["requirements"] and s["jobs"][0]["pick"]["score"] == 90
+    row = s["jobs"][2]
+    assert row["pick"] == {"verdict": "good", "score": 70, "screen": {"fit": 55}, "fit": {"coverage": 0.5}}
+    assert row["questions"] == [] and row["plan"] == []
+    status, full = call("GET", "/api/job/b")
+    assert status == 200 and "light" not in full and full["pick"]["stage1"] == ["+27 posted 4d ago"]
+    assert [q["label"] for q in full["questions"]] == ["Why us?"] and full["plan"][0]["kind"] == "draft"
+    assert call("GET", "/api/job/e")[0] == 404          # a posting that isn't on the list
+    # the extension fills by itself for any job on the list, and for the one you've just sent
+    for job_id, on_list in (("b", True), ("d", True), ("e", False)):
+        plan = call("POST", "/api/ext/plan", {"url": f"https://x/{job_id}", "fields": []})[1]
+        assert plan["job"]["in_batch"] is on_list and (plan["job"]["id"] == job_id) is on_list
+    assert call("GET", "/api/days")[1][-1] == {"date": "2026-11-01", "joined": 4, "applied": 0, "skipped": 0}

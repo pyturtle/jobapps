@@ -12,9 +12,9 @@ def test_record_timer_and_archive(tmp_path):
     conn = db.connect(tmp_path / "t.db")
     db.upsert_listings(conn, [listing("a", "Trimble", ["Toronto, ON"]), listing("b", "Simbe", ["Burlingame, CA"]),
                               listing("c", "Altera", ["Toronto, ON"]), listing("d", "Old Co", ["Ottawa, ON"], False)], False)
-    db.add_to_batch(conn, "2026-10-25", ["a", "b"])
-    db.add_to_batch(conn, "2026-10-26", ["b"])              # unfinished: carried
-    db.add_to_batch(conn, "2026-10-26", ["c"], how="added")  # you added it
+    db.add_to_list(conn, "2026-10-25", ["a", "b"])
+    db.add_to_list(conn, "2026-10-26", ["b"])              # still waiting from the day before: nothing to record
+    db.add_to_list(conn, "2026-10-26", ["c"], how="added")  # you added it
     db.log_event(conn, "d", "ruled_out", "2026-10-25", {"reason": "needs a master's"})
     db.add_activity(conn, "a", at=1000.0)
     db.add_activity(conn, "a", at=1010.0)                    # same 30 s slice: counted once
@@ -23,7 +23,7 @@ def test_record_timer_and_archive(tmp_path):
         db.add_activity(conn, "b", at=5000.0 + t)            # 10 minutes
     db.set_status(conn, "a", "applied")
     db.set_status(conn, "b", "applied")
-    assert [e["kind"] for e in db.events_for(conn, "b")] == ["picked", "carried", "applied"]
+    assert [e["kind"] for e in db.events_for(conn, "b")] == ["picked", "applied"]
     assert [e["kind"] for e in db.events_for(conn, "c")] == ["added"]
 
     page = records.postings(conn)
@@ -45,7 +45,7 @@ def test_record_timer_and_archive(tmp_path):
 def test_repick_keeps_a_record(tmp_path):
     conn = db.connect(tmp_path / "t.db")
     db.upsert_listings(conn, [listing("a", "Trimble", ["Toronto, ON"])], False)
-    db.add_to_batch(conn, "2026-10-26", ["a"])
+    db.add_to_list(conn, "2026-10-26", ["a"])
     assert db.reset_new_picks(conn, "2026-10-26") == 1
     assert [e["kind"] for e in db.events_for(conn, "a")] == ["picked", "released"]
     assert records.postings(conn)["rows"][0]["status"] == "released"
@@ -55,7 +55,7 @@ def test_history_keeps_links_to_past_applications(tmp_path):
     conn = db.connect(tmp_path / "t.db")
     db.upsert_listings(conn, [listing("a", "Trimble", ["Toronto, ON"])], False)
     db.save_form(conn, "a", "workday", "Build test tooling in Python.", [])
-    db.add_to_batch(conn, "2026-10-26", ["a"])
+    db.add_to_list(conn, "2026-10-26", ["a"])
     db.set_status(conn, "a", "applied", url="https://trimble.wd1.myworkdayjobs.com/x/job/y_R1/apply/applyManually")
     row = db.history(conn)[0]
     assert row["url"] == "https://x/a" and row["saved_copy"] is True
@@ -66,7 +66,7 @@ def test_history_keeps_links_to_past_applications(tmp_path):
 def test_one_submission_is_one_event(tmp_path):
     conn = db.connect(tmp_path / "t.db")
     db.upsert_listings(conn, [listing("a", "Acme", ["Toronto, ON"])], False)
-    db.add_to_batch(conn, "2026-10-26", ["a"])
+    db.add_to_list(conn, "2026-10-26", ["a"])
     db.set_status(conn, "a", "applied")                                     # marked on the dashboard: no page
     db.set_status(conn, "a", "applied", url="https://acme.example/thanks")  # then the extension says where
     db.set_status(conn, "a", "applied", url="https://acme.example/frame")   # and again from another frame
@@ -92,13 +92,11 @@ def test_no_repeats(tmp_path, monkeypatch):
     conn = db.connect(tmp_path / "t.db")
     db.upsert_listings(conn, [listing("a", "Trimble", ["Toronto, ON"]), listing("b", "Simbe", ["Toronto, ON"]),
                               listing("c", "Altera", ["Toronto, ON"]), listing("d", "Intel", ["Toronto, ON"])], False)
-    db.add_to_batch(conn, "2026-10-20", ["a"])        # too old to carry any more
-    db.add_to_batch(conn, "2026-10-27", ["b", "c"])
+    db.add_to_list(conn, "2026-10-20", ["a"])
+    db.add_to_list(conn, "2026-10-27", ["b", "c"])
     db.set_status(conn, "c", "applied")
     db.log_event(conn, "d", "ruled_out", "2026-10-27", {"reason": "graduate students only"})
-    monkeypatch.setattr(pipeline, "still_open", lambda conn, job, log=print: True)
-    cfg = {"carry_over": True, "carry_days": 3, "carry_max": 5}
-    assert pipeline.carry_over(conn, cfg, date(2026, 10, 28)) == ["b"]           # a is from 8 days ago
+    assert {r["job_id"] for r in db.queue(conn)} == {"a", "b"}                    # a is from 8 days ago and still waiting
     ids, keys = pipeline.already_seen(conn)
     assert ids == {"a", "b", "c", "d"}                                            # never picked again
     # a role that was ruled out is not read again under another link either

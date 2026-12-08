@@ -71,7 +71,7 @@ chrome.permissions.onAdded.addListener(async (added) => {
 chrome.permissions.onRemoved.addListener(() => { syncSites().catch(() => {}); });
 chrome.runtime.onInstalled.addListener(() => { syncSites().catch(() => {}); });
 
-// Which of today's jobs each tab is working on. An application often continues on another site (a career page
+// Which job on your list each tab is working on. An application often continues on another site (a career page
 // hands you to its ATS, Workday shows your candidate home after you submit): pages there still belong to that job,
 // for the timer and for "applied". Only a page of the same company inherits it, for 3 hours after the last use.
 const TAB_JOB_MS = 3 * 60 * 60 * 1000;

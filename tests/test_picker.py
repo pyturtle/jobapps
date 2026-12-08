@@ -57,6 +57,25 @@ def test_scoring_prefers_fresh_readable_toronto_roles():
     assert any("Toronto area" in r for r in toronto.reasons)
 
 
+def test_the_first_days_count_for_most_of_a_postings_freshness():
+    """Most applications arrive in a posting's first days, so the points for being new halve every week instead of
+    falling by one a day: a week-old posting has lost half, and one three weeks old is nearly level with the oldest."""
+    from jobapps.picker import points, recency
+    s = load_config()["scoring"]
+    assert [recency(age, s) for age in (0, 2, 4, 7, 14, 21, 30, 60, 999)] == [40, 33, 27, 20, 10, 5, 2, 0, 0]
+    assert recency(1, s) - recency(8, s) > recency(8, s) - recency(15, s) > recency(15, s) - recency(22, s) > 0
+    # past stale_after_days (21) it goes on sinking, two points a week, so a 65-day-old posting ranks under a 30-day-old one
+    f = load_config()["filters"]
+    assert [recency(age, s, f) for age in (4, 21, 30, 45, 65, 90, 999)] == [27, 5, -1, -7, -13, -20, -20]
+    straight = {"recency_max": 30, "recency_half_life_days": 0, "recency_per_day": 1}
+    assert [recency(age, straight) for age in (0, 7, 30, 45)] == [30, 23, 0, 0]       # the older rule, still there
+    # a posting past the age filter still gets its points: one already on your list is ranked by them
+    cfg = load_config()
+    assert not evaluate(listing(1, days_ago=30), cfg, TODAY).eligible            # this helper's "no date at all"
+    score, reasons = points(listing(1, days_ago=30), cfg, TODAY)
+    assert score > 0 and any("Toronto area" in r for r in reasons) and "-20 no posting date" in reasons
+
+
 def test_titles_in_french_and_without_the_word_engineer_pass_the_title_filter():
     cfg = load_config()
     for title in ("Stagiaire en développement logiciel", "Stagiaire developpeur(se) de logiciels",

@@ -1,5 +1,6 @@
-"""The shortlist and screening steps of the daily pipeline: who gets a place, and what a place costs."""
-from datetime import date, datetime
+"""The shortlist and screening steps of the daily pipeline: who gets a place, and what a place costs. And the
+running list those places are on: what stays, what leaves, and the order it is in."""
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -21,12 +22,15 @@ def listing(i, company, location="Toronto, ON", days=1, title="Software Engineer
 
 @pytest.fixture
 def day(tmp_path, monkeypatch):
-    """A day's build with every posting open and readable and Claude faked: day.build(listings, cfg) -> picked ids;
-    day.read is what was shortlisted and day.screened what was sent to be screened, in order."""
+    """A day's build with every posting open and readable and Claude faked: day.build(listings, cfg) -> the ids
+    picked that day; day.read is what was shortlisted and day.screened what was sent to be screened, in order.
+    day.state[id] = "closed" or "unknown" changes what asking for a posting says; day.fits[id] its screened fit."""
     class Day:
         conn = db.connect(tmp_path / "t.db")
         read: list[str] = []
         screened: list[str] = []
+        state: dict[str, str] = {}
+        fits: dict[str, int] = {}
 
         def config(self, **top_level):
             cfg = load_config()
@@ -34,19 +38,23 @@ def day(tmp_path, monkeypatch):
             cfg.update(top_level)
             return cfg
 
-        def build(self, listings, cfg):
+        def build(self, listings, cfg, today=TODAY, **kw):
             db.upsert_listings(self.conn, listings, False)
-            pipeline.build_batch(self.conn, cfg, Profile({}), TODAY, log=lambda *a: None)
-            return [r["job_id"] for r in db.batch(self.conn, TODAY.isoformat())]
+            pipeline.build_queue(self.conn, cfg, Profile({}), today, recheck_open=True, log=lambda *a: None, **kw)
+            return db.picked_on(self.conn, today.isoformat())
+
+        def waiting(self):
+            return [r["job_id"] for r in db.queue(self.conn)]
 
     d = Day()
-    monkeypatch.setattr(pipeline, "still_open", lambda conn, job, log=print: True)
+    monkeypatch.setattr(pipeline, "posting_state", lambda conn, job, log=print: d.state.get(job["id"], "open"))
     monkeypatch.setattr(pipeline, "description_for", lambda conn, job: d.read.append(job["id"]) or POSTING)
     monkeypatch.setattr(pipeline.drafts, "has_material", lambda profile: True)
     monkeypatch.setattr(pipeline.drafts, "background", lambda profile: BACKGROUND)
     monkeypatch.setattr(pipeline.llm, "backend", lambda cfg: "claude-cli")
     monkeypatch.setattr(pipeline.screen, "screen_many", lambda cfg, profile, bg, items, log=print: {
-        j["id"]: d.screened.append(j["id"]) or {"fit": 80, "verdict": "strong", "blockers": [], "requirements": []}
+        j["id"]: d.screened.append(j["id"]) or {"fit": d.fits.get(j["id"], 80), "verdict": "strong", "blockers": [],
+                                                "requirements": []}
         for j, _ in items})
     return d
 
@@ -71,8 +79,7 @@ def test_no_share_left_once_the_day_has_its_posting_abroad(day):
     day.build([listing("us0", "Alpha", "Austin, TX", days=0), listing("ca0", "Maple", days=3)], cfg)
     day.read.clear()
     more = [listing("us1", "Bravo", "Seattle, WA", days=0), listing("ca1", "Birch", days=3)]
-    db.upsert_listings(day.conn, more, False)
-    pipeline.build_batch(day.conn, cfg, Profile({}), TODAY, extra=2, log=lambda *a: None)
+    day.build(more, cfg, extra=2)
     assert day.read == ["ca1"]                                              # the one outside Canada isn't even read
 
 
@@ -104,7 +111,7 @@ def test_companies_in_their_cooldown_are_shortlisted_last(day):
     cfg = day.config(daily_count=1)
     cfg["fit"]["shortlist"] = 1
     db.upsert_listings(day.conn, [listing("had", "Acme", days=5)], False)
-    db.add_to_batch(day.conn, "2026-10-30", ["had"])
+    db.add_to_list(day.conn, "2026-10-30", ["had"])
     db.set_status(day.conn, "had", "applied")
     picked = day.build([listing("acme-2", "Acme", days=0, title="Software Developer Intern"),
                         listing("zeta", "Zeta", days=9)], cfg)
@@ -157,3 +164,103 @@ def test_a_posting_ruled_out_again_after_a_recheck_stays_out(day):
         db.log_event(day.conn, "a", kind, "2026-10-30", {"reason": "graduate students only"})
     assert pipeline.already_seen(day.conn)[0] == {"a"}
     assert records.postings(day.conn)["rows"][0]["status"] == "ruled_out"
+
+
+# --- the running list ---------------------------------------------------------
+
+def test_what_you_have_not_applied_to_stays_and_is_ranked_again_each_day(day):
+    """A day you don't apply costs a posting nothing but the points for being new: it is still on the list the
+    next day and the week after, below what has come in since."""
+    cfg = day.config(daily_count=1)
+    assert day.build([listing("mon", "Acme", days=3)], cfg) == ["mon"]
+    tuesday = TODAY + timedelta(days=1)
+    assert day.build([listing("tue", "Globex", days=-1)], cfg, today=tuesday) == ["tue"]   # posted that morning
+    assert day.waiting() == ["tue", "mon"]
+    assert day.build([], cfg, today=TODAY + timedelta(days=9)) == []
+    assert day.waiting() == ["tue", "mon"]                                 # nine days on, nothing has dropped off
+    why = db.ranking(day.conn, "mon")
+    assert "posted 12d ago" in " ".join(why["stage1"]) and why["score"] < db.get_pick(day.conn, "mon")["score"]
+    db.set_status(day.conn, "tue", "applied")
+    assert day.waiting() == ["mon"] and db.queue(day.conn)[0]["position"] == 1   # the next one moves up
+
+
+def test_a_full_list_lets_in_only_what_outranks_it(day):
+    """With `queue_size` waiting, a new posting needs a better score than the last of them. One that hasn't is not
+    ruled out: it is still there to be picked when the list has room, or when you ask for more."""
+    cfg = day.config(daily_count=5, queue_size=2)
+    posts = [listing("a", "Acme", days=0), listing("b", "Globex", days=1), listing("c", "Initech", days=2)]
+    assert day.build(posts, cfg) == ["a", "b"]                 # c passes every rule and ranks third of two places
+    assert "c" not in pipeline.already_seen(day.conn)[0]
+    tuesday = TODAY + timedelta(days=1)
+    assert day.build([listing("d", "Hooli", days=-1)], cfg, today=tuesday) == ["d"]   # newer than both: it gets in
+    assert day.waiting() == ["d", "a", "b"]                    # and nothing is pushed off to make room
+    assert day.build([], cfg, today=tuesday, extra=1) == ["d", "c"]                    # "add one more": no test to pass
+    assert day.waiting() == ["d", "a", "b", "c"]
+    db.set_status(day.conn, "a", "applied")
+    db.set_status(day.conn, "b", "skipped")
+    db.set_status(day.conn, "d", "applied")
+    wednesday = TODAY + timedelta(days=2)
+    assert day.build([listing("e", "Zeta", days=9)], cfg, today=wednesday) == ["e"]    # room again: an older one is welcome
+
+
+def test_no_screen_is_spent_on_a_posting_that_could_not_get_on_the_list(day):
+    cfg = day.config(daily_count=5, queue_size=1)
+    day.build([listing("a", "Acme", days=0)], cfg)
+    day.screened.clear()
+    assert day.build([listing("old", "Globex", days=60)], cfg) == ["a"]
+    assert day.screened == []            # 40 points for a perfect fit wouldn't make up for two months
+
+
+def test_the_days_share_is_counted_once_however_often_the_run_repeats(day):
+    cfg = day.config(daily_count=2)
+    posts = [listing(i, name, days=n) for n, (i, name) in enumerate([("a", "Acme"), ("b", "Globex"), ("c", "Initech")])]
+    assert day.build(posts, cfg) == ["a", "b"]
+    assert day.build([], cfg) == ["a", "b"]                    # the hourly retry after a failed run adds nothing
+    assert db.reset_new_picks(day.conn, TODAY.isoformat()) == 2
+    assert day.build([], cfg) == ["c"]                         # a re-pick: the ones taken back aren't offered again
+
+
+def test_closed_and_overdue_postings_leave_the_list(day):
+    cfg = day.config(daily_count=4)
+    posts = [listing("open", "Acme", days=0), listing("closed", "Globex", days=1), listing("late", "Initech", days=2),
+             listing("mine", "Hooli", days=3)]
+    db.upsert_listings(day.conn, posts, False)
+    db.add_to_list(day.conn, "2026-10-30", ["open", "closed", "late"])
+    db.add_to_list(day.conn, "2026-10-30", ["mine"], how="added")
+    for job_id in ("late", "mine"):
+        db.save_form(day.conn, job_id, "greenhouse", POSTING + "Application deadline: October 31, 2026.\n", [])
+    day.state["closed"] = "closed"
+    day.build([], cfg)
+    assert day.waiting() == ["mine", "open"]                   # yours first, although it is the oldest
+    notes = {r["job_id"]: r["note"] for r in db.finished_on(day.conn, db.now()[:10])}
+    assert notes == {"closed": "posting closed", "late": "application deadline Oct 31, 2026 has passed"}
+
+
+def test_a_posting_its_feed_dropped_closes_when_the_site_cannot_be_asked(day):
+    cfg = day.config(daily_count=0)
+    posts = [listing("gone", "Acme"), listing("flagged", "Globex"), listing("live", "Initech"), listing("quiet", "Hooli")]
+    for p in posts[:3]:
+        p["active"] = False                                    # no feed lists these three as open any more
+    db.upsert_listings(day.conn, posts, False)
+    day.conn.execute("UPDATE listings SET last_seen = '2026-10-28T07:30:00' WHERE id = 'gone'")   # left its feed days ago
+    day.conn.execute("UPDATE listings SET last_seen = '2026-11-02T07:30:00' WHERE id != 'gone'")
+    db.add_to_list(day.conn, "2026-10-30", [p["id"] for p in posts])
+    day.state.update(gone="unknown", flagged="unknown", quiet="unknown")   # "live": its own site says it is open
+    day.build([], cfg)
+    assert sorted(day.waiting()) == ["flagged", "live", "quiet"]   # one day's flag could be the feed's slip
+    day.build([], cfg, today=TODAY + timedelta(days=1))
+    assert sorted(day.waiting()) == ["flagged", "live", "quiet"]
+    day.build([], cfg, today=TODAY + timedelta(days=2))
+    assert sorted(day.waiting()) == ["live", "quiet"]
+    assert db.get_status(day.conn, "flagged") == "closed" and db.get_status(day.conn, "gone") == "closed"
+
+
+def test_a_deadline_this_week_moves_a_posting_up(day):
+    cfg = day.config(daily_count=0)
+    db.upsert_listings(day.conn, [listing("newer", "Acme", days=1), listing("due", "Globex", days=3)], False)
+    db.add_to_list(day.conn, "2026-10-30", ["newer", "due"])
+    db.save_form(day.conn, "newer", "greenhouse", POSTING, [])
+    db.save_form(day.conn, "due", "greenhouse", POSTING + "Applications close November 6, 2026.\n", [])
+    day.build([], cfg)
+    assert day.waiting() == ["due", "newer"]
+    assert any("apply soon" in p for p in db.ranking(day.conn, "due")["fit"]["points"])

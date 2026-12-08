@@ -1,4 +1,4 @@
-// Toolbar popup: today's applications from your JobApps server, and a button to fill the current page.
+// Toolbar popup: the top of your list from your JobApps server, and a button to fill the current page.
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const VERDICT = { strong: 'Strong', good: 'Good', stretch: 'Stretch', 'long shot': 'Long shot' };
 
@@ -27,19 +27,26 @@ function render(s, error) {
   if (error) {
     app.innerHTML = `${head}<p class="problem">Can't reach your JobApps server (${esc(error)}). Check that Tailscale is on, then reopen this.</p>${fill}${foot}`;
   } else {
+    // Your list runs on from day to day: the server sends every job still waiting, best first, then today's finished ones.
     const jobs = s.jobs || [];
+    const waiting = jobs.filter((j) => j.status === 'pending');
+    const applied = jobs.filter((j) => j.status === 'applied').length;
+    const next = waiting.slice(0, Math.max(1, Number(s.daily_count) || 10));
     const date = new Date(`${s.date}T12:00:00`).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
-    const list = jobs.length
-      ? `<ol>${jobs.map((j) => `<li class="${j.status !== 'pending' ? 'done' : ''}"><button class="job" data-url="${esc(j.url)}" title="Open the application">
-          <span class="n">${j.status === 'applied' ? '✓' : j.position}</span>
-          <span><span class="co">${esc(j.company)}</span><span class="ti">${esc(j.title)}</span></span>${fitChip(j.pick)}</button></li>`).join('')}</ol>`
-      : '<p class="muted pad">No jobs picked yet today. They arrive each morning.</p>';
-    // Before the morning run, the server sends the jobs you haven't finished from earlier days.
-    const day = s.preview
-      ? `<div class="day"><p>${jobs.length ? 'Not finished from earlier days. New picks arrive this morning.' : esc(date)}</p></div>`
-      : `<div class="day"><p>${esc(date)} &nbsp; <b>${s.done}</b> of <b>${jobs.length}</b> done</p>
-      <div class="bar">${jobs.map((j) => `<span class="${esc(j.status)}"></span>`).join('')}</div></div>`;
-    app.innerHTML = `${head}${day}${list}${fill}${foot}`;
+    const list = next.length
+      ? `<ol>${next.map((j, i) => `<li><button class="job" data-url="${esc(j.url)}" title="Open the application">
+          <span class="n">${i + 1}</span>
+          <span><span class="co">${esc(j.company)}</span><span class="ti">${esc(j.title)}</span></span>${fitChip(j.pick)}</button></li>`).join('')}</ol>
+          ${waiting.length > next.length ? `<p class="muted rest">and ${waiting.length - next.length} more after these, on the dashboard</p>` : ''}`
+      : '<p class="muted pad">Nothing waiting on your list. New postings join each morning.</p>';
+    const day = `<div class="day"><p>${esc(date)} &nbsp; <b>${waiting.length}</b> to apply to${applied ? `, <b>${applied}</b> applied today` : ''}</p></div>`;
+    const tab = shownTab();
+    const tabs = `<nav class="tabs" role="tablist">${Object.entries(TABS).map(([k, label]) =>
+      `<button role="tab" data-tab="${k}" aria-selected="${k === tab}">${label}</button>`).join('')}</nav>`;
+    app.innerHTML = `${head}${tabs}<section data-panel="jobs" ${tab === 'jobs' ? '' : 'hidden'}>${day}${list}</section>
+      <section data-panel="hackathons" ${tab === 'hackathons' ? '' : 'hidden'}><p class="muted pad">Loading hackathons…</p></section>${fill}${foot}`;
+    document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
+    if (tab === 'hackathons') loadHackathons();
   }
   offerSite();
   document.getElementById('fill').addEventListener('click', async () => {
@@ -48,6 +55,54 @@ function render(s, error) {
     window.close();
   });
   document.querySelectorAll('.job').forEach((b) => b.addEventListener('click', () => {
+    chrome.tabs.create({ url: b.dataset.url });
+    window.close();
+  }));
+}
+
+// Two tabs: your list, and the hackathons coming up in your places (the dashboard's Hackathons tab). The one you
+// had open last time opens again.
+const TABS = { jobs: 'Your list', hackathons: 'Hackathons' };
+function shownTab() {
+  try { return TABS[localStorage.getItem('tab')] ? localStorage.getItem('tab') : 'jobs'; } catch (e) { return 'jobs'; }
+}
+function showTab(tab) {
+  try { localStorage.setItem('tab', tab); } catch (e) { /* only a convenience */ }
+  document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === tab)));
+  document.querySelectorAll('[data-panel]').forEach((p) => { p.hidden = p.dataset.panel !== tab; });
+  if (tab === 'hackathons') loadHackathons();
+}
+
+let hackathonsLoaded = false;
+async function loadHackathons() {
+  if (hackathonsLoaded) return;
+  hackathonsLoaded = true;
+  const panel = document.querySelector('[data-panel="hackathons"]');
+  let v;
+  try {
+    const res = await fetch(`${JOBAPPS_SERVER}/api/hackathons`);
+    if (!res.ok) throw new Error(`the server answered ${res.status}`);
+    v = await res.json();
+  } catch (e) {
+    hackathonsLoaded = false;
+    panel.innerHTML = `<p class="problem">Couldn't load hackathons (${esc(e.message)}).</p>`;
+    return;
+  }
+  const open = (v.rows || []).filter((r) => !r.status && r.big !== false);  // the big ones; the rest are on the dashboard
+  const soon = (r) => (r.expected ? 'not listed yet' : r.days == null ? '' : r.days < 0 ? 'on now' : r.days === 0 ? 'today' : r.days === 1 ? 'tomorrow' : `in ${r.days} days`);
+  const shown = open.slice(0, 8);
+  panel.innerHTML = shown.length
+    ? `<div class="day"><p><b>${open.length}</b> big ${open.length === 1 ? 'one' : 'ones'} coming up</p></div>
+       <ol>${shown.map((r) => {
+         const d = new Date(`${r.starts}T12:00:00`);
+         return `<li><button class="job hk" data-url="${esc(r.url)}" title="Open its page">
+           <span class="cal"><b>${esc(d.toLocaleDateString(undefined, { month: 'short' }))}</b>${d.getDate()}</span>
+           <span><span class="co">${esc(r.name)}</span><span class="ti">${esc(r.place || r.area)}</span></span>
+           <span class="soon">${esc(soon(r))}</span></button></li>`;
+       }).join('')}</ol>
+       ${open.length > shown.length ? `<p class="muted rest">and ${open.length - shown.length} more on the dashboard</p>` : ''}`
+    : '<p class="muted pad">No big hackathons to look at in your places right now. New ones are looked for each morning.</p>';
+  panel.querySelectorAll('.job').forEach((b) => b.addEventListener('click', () => {
     chrome.tabs.create({ url: b.dataset.url });
     window.close();
   }));

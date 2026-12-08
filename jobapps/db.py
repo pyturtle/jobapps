@@ -1,4 +1,4 @@
-"""SQLite state: listings, the daily batches, application status, prefetched forms, drafted answers."""
+"""SQLite state: listings, your running list, application status, prefetched forms, drafted answers."""
 from __future__ import annotations
 
 import json
@@ -23,9 +23,12 @@ CREATE TABLE IF NOT EXISTS applications (
     updated_at TEXT,
     note TEXT
 );
-CREATE TABLE IF NOT EXISTS batches (
+CREATE TABLE IF NOT EXISTS batches (          -- the day each job joined your list (older rows: each day's own list)
     date TEXT, position INTEGER, job_id TEXT,
     PRIMARY KEY (date, job_id)
+);
+CREATE TABLE IF NOT EXISTS queue (            -- your running list: where each waiting job ranks, and why
+    job_id TEXT PRIMARY KEY, position INTEGER, score INTEGER, detail TEXT, ranked_at TEXT
 );
 CREATE TABLE IF NOT EXISTS forms (
     job_id TEXT PRIMARY KEY,
@@ -46,8 +49,8 @@ CREATE TABLE IF NOT EXISTS picks (            -- why each job was chosen, frozen
     date TEXT, job_id TEXT, score INTEGER, detail TEXT,
     PRIMARY KEY (date, job_id)
 );
-CREATE TABLE IF NOT EXISTS events (           -- permanent record: picked, carried, added, released, ruled_out,
-    id INTEGER PRIMARY KEY AUTOINCREMENT,      -- rechecked, opened, applied, skipped, closed, reopened. Never deleted.
+CREATE TABLE IF NOT EXISTS events (           -- permanent record: picked, added, released, ruled_out, rechecked, opened,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,      -- applied, skipped, closed, reopened ("carried": older days). Never deleted.
     job_id TEXT, kind TEXT, at TEXT, day TEXT, detail TEXT
 );
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id);
@@ -62,6 +65,11 @@ CREATE TABLE IF NOT EXISTS unanswered_seen (  -- which applications asked each q
 CREATE TABLE IF NOT EXISTS activity (         -- the timer: each 30-second slice you were working on an application
     job_id TEXT, slot INTEGER,
     PRIMARY KEY (job_id, slot)
+);
+CREATE TABLE IF NOT EXISTS hackathons (       -- hackathons in your places (hackathons.py): as the sites list them, and
+    id TEXT PRIMARY KEY, data TEXT,            -- what you did: status '' (to look at), applied or passed
+    starts TEXT, ends TEXT, active INTEGER, first_seen TEXT, last_seen TEXT,
+    status TEXT DEFAULT '', status_at TEXT
 );
 """
 
@@ -209,10 +217,53 @@ def get_meta(conn, key: str, default: str | None = None) -> str | None:
     return row["value"] if row else default
 
 
-def set_meta(conn, key: str, value: str) -> None:
-    conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                 (key, value))
+def set_meta(conn, key: str, value: str | None) -> None:
+    """None forgets the key."""
+    if value is None:
+        conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+    else:
+        conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                     (key, value))
     conn.commit()
+
+
+# --- hackathons ---------------------------------------------------------------
+
+HACKATHON_STATUS = ("", "applied", "passed")
+
+
+def upsert_hackathons(conn, events: list[dict], read: set[str]) -> None:
+    """What the sites list today. One that none of its sources lists any more is put away, but only when
+    every one of those sources was read: a site that was down says nothing about its events."""
+    stamp = now()
+    for e in events:
+        conn.execute(
+            """INSERT INTO hackathons(id, data, starts, ends, active, first_seen, last_seen)
+               VALUES(?, ?, ?, ?, 1, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET data = excluded.data, starts = excluded.starts, ends = excluded.ends,
+                   active = 1, last_seen = excluded.last_seen""",
+            (e["id"], json.dumps(e), e["starts"], e["ends"], stamp, stamp))
+    seen = {e["id"] for e in events}
+    for r in conn.execute("SELECT id, data FROM hackathons WHERE active = 1").fetchall():
+        if r["id"] not in seen and set(json.loads(r["data"]).get("sources") or []) <= read:
+            conn.execute("UPDATE hackathons SET active = 0 WHERE id = ?", (r["id"],))
+    conn.commit()
+
+
+def hackathons(conn) -> list[dict]:
+    """Every hackathon still listed, and any you marked that isn't, soonest first."""
+    rows = conn.execute("SELECT * FROM hackathons WHERE active = 1 OR status != '' ORDER BY starts, id").fetchall()
+    return [{**json.loads(r["data"]), "status": r["status"] or "", "status_at": r["status_at"], "listed": bool(r["active"]),
+             "first_seen": r["first_seen"]} for r in rows]
+
+
+def set_hackathon_status(conn, hackathon_id: str, status: str) -> bool:
+    if status not in HACKATHON_STATUS:
+        raise ValueError(f"bad hackathon status {status!r}")
+    cur = conn.execute("UPDATE hackathons SET status = ?, status_at = ? WHERE id = ?",
+                       (status, now() if status else None, hackathon_id))
+    conn.commit()
+    return cur.rowcount > 0
 
 
 # --- listings ---------------------------------------------------------------
@@ -276,7 +327,7 @@ def deactivate(conn, job_id: str) -> None:
     conn.commit()
 
 
-# --- applications & batches -------------------------------------------------
+# --- applications & your list -----------------------------------------------
 
 def tracked_ids(conn) -> set[str]:
     return {r["job_id"] for r in conn.execute("SELECT job_id FROM applications")}
@@ -305,85 +356,113 @@ def set_status(conn, job_id: str, status: str, note: str | None = None, url: str
     conn.commit()
 
 
-def batch(conn, date: str) -> list[dict]:
-    rows = conn.execute(
-        """SELECT b.position, b.job_id, COALESCE(a.status, 'pending') AS status, a.first_assigned, a.note
-           FROM batches b LEFT JOIN applications a ON a.job_id = b.job_id
-           WHERE b.date = ? ORDER BY b.position""",
-        (date,),
-    ).fetchall()
-    return [dict(r) for r in rows]
+# How a job came onto your list: "picked" by the daily run or "added" by you (the last time it was put there).
+_HOW = ("COALESCE((SELECT e.kind FROM events e WHERE e.job_id = a.job_id AND e.kind IN ('picked', 'added') "
+        "ORDER BY e.id DESC LIMIT 1), 'picked')")
 
 
-def pending_before(conn, date: str) -> list[str]:
-    """Pending jobs assigned on earlier days, oldest first (stable order)."""
+def queue(conn) -> list[dict]:
+    """Your running list: every job you were given or added and haven't applied to, skipped or seen close, best
+    first as last ranked (pipeline.rank_queue). `position` counts from 1 with no gaps, so it is the same number on
+    the dashboard, in the extension and for `ja apply 3`. One not ranked yet comes after the rest, newest first."""
     rows = conn.execute(
-        """SELECT a.job_id FROM applications a
-           JOIN (SELECT job_id, MIN(date) AS d, MIN(position) AS p FROM batches GROUP BY job_id) b
-             ON b.job_id = a.job_id
-           WHERE a.status = 'pending' AND b.d < ?
-           ORDER BY b.d, b.p, a.job_id""",
-        (date,),
-    ).fetchall()
+        f"""SELECT a.job_id, a.status, a.first_assigned, a.note, q.score, {_HOW} AS how
+            FROM applications a LEFT JOIN queue q ON q.job_id = a.job_id
+            WHERE a.status = 'pending'
+            ORDER BY q.position IS NULL, q.position, a.first_assigned DESC, a.job_id""").fetchall()
+    return [{"position": i, **dict(r)} for i, r in enumerate(rows, start=1)]
+
+
+def finished_on(conn, day: str) -> list[dict]:
+    """The jobs you applied to or skipped on `day` and the ones that closed then, latest first, shaped like queue()."""
+    rows = conn.execute(
+        f"""SELECT a.job_id, a.status, a.first_assigned, a.note, {_HOW} AS how FROM applications a
+            WHERE a.status != 'pending' AND substr(a.updated_at, 1, 10) = ?
+            ORDER BY a.updated_at DESC, a.job_id""", (day,)).fetchall()
+    return [{"position": 0, "score": None, **dict(r)} for r in rows]
+
+
+def on_list(conn, job_id: str, day: str) -> bool:
+    """Waiting on your list, or finished on `day`: the last pages of an application you just sent still belong to it."""
+    row = conn.execute("SELECT status, updated_at FROM applications WHERE job_id = ?", (job_id,)).fetchone()
+    return bool(row) and (row["status"] == "pending" or (row["updated_at"] or "")[:10] == day)
+
+
+def set_queue(conn, ranked: list[tuple[str, int, dict]]) -> None:
+    """Store the order of your list, best first: (job id, score, the points behind the score)."""
+    stamp = now()
+    conn.execute("DELETE FROM queue")
+    conn.executemany("INSERT INTO queue(job_id, position, score, detail, ranked_at) VALUES(?, ?, ?, ?, ?)",
+                     [(job_id, i, score, json.dumps(detail), stamp)
+                      for i, (job_id, score, detail) in enumerate(ranked, start=1)])
+    conn.commit()
+
+
+def ranking(conn, job_id: str) -> dict | None:
+    """Why a waiting job ranks where it does: get_pick's shape, with the points as of the last ranking."""
+    row = conn.execute("SELECT score, detail FROM queue WHERE job_id = ?", (job_id,)).fetchone()
+    return {"score": row["score"], **json.loads(row["detail"])} if row else None
+
+
+def picked_on(conn, day: str) -> list[str]:
+    """The postings the daily run put on your list on `day`: not the ones you added yourself, nor ones a re-pick
+    took back. A day's allowance of new postings is counted against these."""
+    rows = conn.execute(
+        """SELECT b.job_id FROM batches b WHERE b.date = ? AND EXISTS (
+               SELECT 1 FROM events e WHERE e.job_id = b.job_id AND e.day = b.date AND e.kind = 'picked')
+           ORDER BY b.position""", (day,)).fetchall()
     return [r["job_id"] for r in rows]
 
 
-def unfinished(conn, date: str) -> list[dict]:
-    """pending_before as batch()-shaped rows, so they can be shown before today's list is built."""
-    rows = []
-    for i, job_id in enumerate(pending_before(conn, date), start=1):
-        a = conn.execute("SELECT status, first_assigned, note FROM applications WHERE job_id = ?", (job_id,)).fetchone()
-        rows.append({"position": i, "job_id": job_id, **dict(a)})
-    return rows
-
-
 def days(conn, limit: int = 60) -> list[dict]:
-    """Every day that had a list, newest first, with how much of it is done (status is per job, not per day)."""
-    rows = conn.execute(
-        """SELECT b.date, COUNT(*) AS total,
-                  SUM(COALESCE(a.status, 'pending') != 'pending') AS done,
-                  SUM(COALESCE(a.status, 'pending') = 'applied') AS applied
-           FROM batches b LEFT JOIN applications a ON a.job_id = b.job_id
-           GROUP BY b.date ORDER BY b.date DESC LIMIT ?""",
-        (limit,),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    """Each day something happened, newest first: how many postings joined your list, and how many you applied to
+    or skipped (as things stand now, so an application you undid isn't counted)."""
+    out: dict[str, dict] = {}
+
+    def day(d: str) -> dict:
+        return out.setdefault(d, {"date": d, "joined": 0, "applied": 0, "skipped": 0})
+
+    for r in conn.execute("SELECT first_assigned AS d, COUNT(*) AS n FROM applications "
+                          "WHERE first_assigned IS NOT NULL GROUP BY d").fetchall():
+        day(r["d"])["joined"] = r["n"]
+    for r in conn.execute("""SELECT substr(updated_at, 1, 10) AS d, SUM(status = 'applied') AS applied,
+                                    SUM(status = 'skipped') AS skipped
+                             FROM applications WHERE status IN ('applied', 'skipped') GROUP BY d""").fetchall():
+        day(r["d"]).update(applied=r["applied"], skipped=r["skipped"])
+    return sorted(out.values(), key=lambda x: x["date"], reverse=True)[:limit]
 
 
-def add_to_batch(conn, date: str, job_ids: list[str], how: str = "picked") -> None:
-    """how: "picked" by the daily run (an unfinished job from an earlier day is logged as "carried"),
-    or "added" by you from the postings list."""
+def add_to_list(conn, date: str, job_ids: list[str], how: str = "picked") -> None:
+    """Put jobs on your list as of `date`. how: "picked" by the daily run, or "added" by you from the postings
+    list. A job you already have (waiting, applied to, skipped) is left as it is."""
     start = conn.execute("SELECT COALESCE(MAX(position), 0) FROM batches WHERE date = ?", (date,)).fetchone()[0]
     for offset, job_id in enumerate(job_ids, start=1):
-        if conn.execute("SELECT 1 FROM batches WHERE date = ? AND job_id = ?", (date, job_id)).fetchone():
+        if conn.execute("SELECT 1 FROM applications WHERE job_id = ?", (job_id,)).fetchone():
             continue
-        earlier = conn.execute("SELECT 1 FROM applications WHERE job_id = ?", (job_id,)).fetchone()
-        conn.execute("INSERT OR IGNORE INTO batches(date, position, job_id) VALUES(?, ?, ?)",
+        conn.execute("INSERT OR REPLACE INTO batches(date, position, job_id) VALUES(?, ?, ?)",
                      (date, start + offset, job_id))
-        log_event(conn, job_id, "carried" if earlier and how == "picked" else how, date, {"position": start + offset})
-        conn.execute("INSERT OR IGNORE INTO applications(job_id, status, first_assigned, updated_at) "
-                     "VALUES(?, 'pending', ?, ?)", (job_id, date, now()))
+        log_event(conn, job_id, how, date, {"position": start + offset})
+        conn.execute("INSERT INTO applications(job_id, status, first_assigned, updated_at) VALUES(?, 'pending', ?, ?)",
+                     (job_id, date, now()))
     conn.commit()
 
 
 def reset_new_picks(conn, date: str) -> int:
-    """Forget today's untouched new picks (not carry-overs) so the batch can be rebuilt."""
-    rows = conn.execute(
-        """SELECT b.job_id FROM batches b JOIN applications a ON a.job_id = b.job_id
-           WHERE b.date = ? AND a.status = 'pending' AND a.first_assigned = ?""", (date, date)).fetchall()
-    for r in rows:
-        log_event(conn, r["job_id"], "released", date, {"why": "re-picked"})
-        conn.execute("DELETE FROM batches WHERE date = ? AND job_id = ?", (date, r["job_id"]))
-        conn.execute("DELETE FROM applications WHERE job_id = ?", (r["job_id"],))
-        conn.execute("DELETE FROM picks WHERE date = ? AND job_id = ?", (date, r["job_id"]))
+    """Take back the postings the daily run put on your list on `date` that you haven't touched, so that day's
+    share can be picked again. Ones you added yourself stay."""
+    taken = 0
+    for job_id in picked_on(conn, date):
+        if get_status(conn, job_id) != "pending":
+            continue
+        taken += 1
+        log_event(conn, job_id, "released", date, {"why": "re-picked"})
+        conn.execute("DELETE FROM batches WHERE date = ? AND job_id = ?", (date, job_id))
+        conn.execute("DELETE FROM applications WHERE job_id = ?", (job_id,))
+        conn.execute("DELETE FROM queue WHERE job_id = ?", (job_id,))
+        conn.execute("DELETE FROM picks WHERE date = ? AND job_id = ?", (date, job_id))
     conn.execute("DELETE FROM meta WHERE key = ?", (f"excluded:{date}",))
     conn.commit()
-    return len(rows)
-
-
-def remove_from_batch(conn, date: str, job_id: str) -> None:
-    conn.execute("DELETE FROM batches WHERE date = ? AND job_id = ?", (date, job_id))
-    conn.commit()
+    return taken
 
 
 def counts(conn) -> dict[str, int]:

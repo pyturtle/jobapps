@@ -11,7 +11,7 @@ git.
 | Where | What |
 |---|---|
 | `profile.yaml`, `background.md`, `learned_answers.yaml`, `resume.pdf` | your details, notes, remembered answers and resume |
-| `data/jobapps.db` | postings, daily lists, application forms, drafted and edited answers, the event log and the per-application timer |
+| `data/jobapps.db` | postings, your list, application forms, drafted and edited answers, the event log and the per-application timer |
 | `data/backups/` | a copy of the database, `profile.yaml`, `background.md` and `learned_answers.yaml` from each of the last 7 daily runs |
 | `data/prompts/` | every prompt sent for drafting, which includes your resume and notes |
 | `data/notes/` | the last copy of each page listed under `notes` in `config.yaml` |

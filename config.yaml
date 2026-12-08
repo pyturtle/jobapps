@@ -1,12 +1,14 @@
 # What to look for and how to rank it. Every rule here is applied in a fixed order, so the
 # same listings on the same day always produce the same picks. `ja explain N` shows the math.
 
-daily_count: 10         # jobs per day
-carry_over: true        # unfinished jobs stay on the list (apart from the day's new picks)...
-carry_days: 3           # ...for this many days; after that they're only under Postings -> On your list
+# Your list is one running list, ranked again every morning. What you don't apply to stays on it until you
+# apply or skip, or until the posting closes: a day you're busy costs a posting nothing.
+daily_count: 10         # the top this many are "Up next"; also the most new postings let onto the list in a day
+queue_size: 30          # once this many are waiting, a new posting only joins if it outranks the last of the best 30
+                        # (so strong new ones always get in, and the days you're busy don't bury the list in weaker ones)
 company_cooldown_days: 30  # one application per company a month unless there aren't enough others: interview rates
                            # fall with each extra application to the same company (Huntr 2026), and Google caps you at 3 per 30 days
-max_per_company: 1      # at most this many jobs from one company per batch
+max_per_company: 1      # at most this many jobs from one company waiting on the list at once
 
 # Public feeds, chosen after checking ~40 candidates on 2026-10-25 (download, parse, overlap with Simplify).
 # A feed that fails to load is skipped for the day and never marks anything closed.
@@ -61,8 +63,13 @@ filters:
   exclude_companies: []
 
 scoring:
-  recency_max: 30        # brand-new posting gets 30 points...
-  recency_per_day: 1     # ...minus 1 per day since posting (0 after a month)
+  recency_max: 40             # a posting from today gets 40 points for being new...
+  recency_half_life_days: 7   # ...and half as many for each week since: 27 at 4 days, 20 at a week, 10 at two, 2 at a
+                              # month. The first days count most because that is when most applications arrive. A
+                              # posting on your list is scored again each morning, so it sinks as it waits.
+                              # (0 here brings back the older straight line: recency_per_day off for each day)
+  recency_stale_per_week: 2   # past filters.stale_after_days a posting also loses 2 points for each further week
+                              # (-13 at 65 days, -20 at 90), so of two old postings the older one ranks lower
   ats:                   # forms we can read ahead of time and fill reliably score higher
     greenhouse: 15
     lever: 15
@@ -114,7 +121,7 @@ screen:
   effort: low
 
 reach_companies: []      # e.g. ["Jane Street", "Google"] - counted as reach roles
-max_reach_per_day: 2     # at most this many stretch/reach roles in a day's batch
+max_reach_per_day: 2     # at most this many stretch/reach roles join the list in a day
 max_outside_canada_per_day: 1   # mainly Canada: US internships need sponsorship (a J-1) and the US big-tech cycle peaks Sep-Oct
 
 # Postings JobApps can't read itself (pages that need JavaScript or turn automated reads away) are looked
@@ -135,7 +142,7 @@ discover:
   max_results: 15
 
 server:
-  daily_at: "07:30"      # when the home server builds the day's list
+  daily_at: "07:30"      # when the home server updates your list each day
   port: 8765             # local port; your other devices reach it through tailscale serve on 8443
   allowed_logins: []     # tailnet logins allowed in; empty = this machine's owner
 
@@ -155,6 +162,46 @@ notes:
 
 browser:
   channel: msedge        # msedge | chrome | "" (bundled Chromium; run `playwright install chromium`)
+
+# Hackathons to apply to, on the dashboard's Hackathons tab: in-person events in these places, read once a
+# day from the sites below (or `ja hackathons --refresh`). An event is kept when its city is one of a place's
+# `cities`, or, with no cities given, its state is one of the place's `states`; a source that only prints a
+# venue (Devpost) is matched on the words in it, a place's `words` included. The first place that fits names
+# it, so the small place goes before the state that holds it. `skip` leaves out events whose name or host
+# has one of those words.
+hackathons:
+  enabled: true
+  places:
+    - name: San Francisco Bay Area
+      min_size: 400                        # a flight away: only the ones worth it
+      states: [CA, California]
+      cities: [San Francisco, South San Francisco, Berkeley, Oakland, Emeryville, Alameda, Palo Alto, Stanford,
+               Menlo Park, Mountain View, Sunnyvale, Santa Clara, San Jose, Cupertino, Milpitas, Los Altos,
+               Redwood City, San Mateo, Burlingame, Foster City, Fremont, Hayward, Pleasanton, Walnut Creek,
+               Sausalito, Daly City]
+      words: [bay area, silicon valley, stanford university, uc berkeley]
+    - name: Elsewhere in California
+      min_size: 800
+      states: [CA, California]
+      words: [university of california, ucla, usc, uc san diego, ucsd, uc irvine, uc davis, uc riverside,
+              uc santa barbara, ucsb, uc santa cruz, caltech, cal poly, los angeles, san diego]
+    - name: Ontario
+      states: [ON, Ontario]
+      words: [toronto, mississauga, waterloo, kitchener, hamilton, ottawa, kingston, guelph, oakville, markham,
+              university of toronto, york university, mcmaster, western university, queen's university]
+  # Only the big ones are listed: at least this many people at its last edition (Devpost's count), signed up
+  # for this one there, or going on Luma. 0 lists every hackathon in your places. A place can set its own.
+  min_size: 300
+  always: [MakeUofT, Hack Western]         # names to list whatever their size
+  ahead_days: 150                          # a big yearly one nobody lists yet is shown this far ahead, on last year's dates
+  sources:
+    - {type: cerebralvalley}               # AI hackathons, most of them in San Francisco
+    - {type: mlh}                          # student hackathons (Major League Hacking's season)
+    - {type: luma, slug: sf}               # Luma's San Francisco page
+    - {type: luma, slug: genai-sf}         # the GenAI Collective's San Francisco calendar
+    - {type: luma, slug: toronto}          # Luma's Toronto page
+    - {type: devpost, search: [San Francisco, California, Toronto, Ontario, Waterloo]}
+  skip: [high school, middle school, teens, k-12]
 
 # Employers polled directly every morning (their own job boards, newest postings first-hand).
 # 136 boards, each verified against its public API on 2026-10-25; the number is Canadian

@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from jobapps import config, db, drafts, fit, llm, notes, pipeline, plan, records, sources
+from jobapps import config, db, drafts, fit, hackathons, llm, notes, pipeline, plan, records, sources
 from jobapps.config import ROOT, load_config, load_learned, load_profile, save_learned
 from jobapps.forms import Field
 from jobapps.rules import Resolver, authoritative, choose_option, display, is_consent, month_year, norm, qkey, rule_source
@@ -209,16 +209,12 @@ def run_daily(more: int = 0, refresh: bool = False, rebuild: bool = False, backu
         if backup:
             try:
                 db.backup(keep=7, files=(config.PROFILE_PATH, config.LEARNED_PATH, config.BACKGROUND_PATH))
-            except (OSError, sqlite3.Error) as exc:  # a full disk shouldn't cost you the day's list as well
+            except (OSError, sqlite3.Error) as exc:  # a full disk shouldn't cost you the day's update as well
                 RUNNER.log(f"! backup failed: {exc}")
-        extra = more
-        if rebuild:
+        if rebuild:  # the day's share of new postings is picked again by the run below
             n = db.reset_new_picks(conn, today.isoformat())
-            RUNNER.log(f"re-picking today ({n} untouched pick(s) released)")
-            rows = db.batch(conn, today.isoformat())
-            kept = sum(1 for r in rows if r["first_assigned"] == today.isoformat())  # carried ones don't count
-            extra = max(0, int(cfg["daily_count"]) - kept) if rows else 0
-        pipeline.run_daily(conn, cfg, profile, today, refresh=refresh, more=extra, log=RUNNER.log)
+            RUNNER.log(f"re-picking today's new postings ({n} you hadn't touched are taken back)")
+        pipeline.run_daily(conn, cfg, profile, today, refresh=refresh, more=more, log=RUNNER.log)
     return job
 
 
@@ -226,10 +222,11 @@ SCHEDULE = {"last_attempt": None, "next_run": None}
 RETRY_MINUTES = 60
 
 
-def schedule_decision(now: datetime, at, has_batch: bool, last_attempt: datetime | None) -> tuple[bool, datetime]:
-    """(run now?, when the next run will be). Pure, so it can be tested."""
+def schedule_decision(now: datetime, at, updated: bool, last_attempt: datetime | None) -> tuple[bool, datetime]:
+    """(run now?, when the next run will be). `updated`: today's update of your list is done. Pure, so it can be
+    tested."""
     today_at = datetime.combine(now.date(), at)
-    if has_batch:
+    if updated:
         return False, today_at + timedelta(days=1)
     if now < today_at:
         return False, today_at
@@ -239,16 +236,16 @@ def schedule_decision(now: datetime, at, has_batch: bool, last_attempt: datetime
 
 
 def scheduler():
-    """Build the day's list at server.daily_at (or as soon as the PC is awake after that). If a run fails or
-    finds nothing - network down, a feed broken - it tries again every hour until today's list exists."""
+    """Update your list at server.daily_at (or as soon as the PC is awake after that): new postings in, closed
+    ones off, the rest ranked for the day. If a run fails, it tries again every hour until one gets through."""
     while True:
         try:
             at = datetime.strptime(str(load_config().get("server", {}).get("daily_at", "07:30")), "%H:%M").time()
             now = datetime.now()
             conn = db.connect()
-            has_batch = bool(db.batch(conn, now.date().isoformat()))
+            updated = db.get_meta(conn, "queue_day") == now.date().isoformat()
             conn.close()
-            due, next_run = schedule_decision(now, at, has_batch, SCHEDULE["last_attempt"])
+            due, next_run = schedule_decision(now, at, updated, SCHEDULE["last_attempt"])
             if due and not RUNNER.running:
                 SCHEDULE["last_attempt"] = now
                 RUNNER.start("daily run", run_daily(backup=True))
@@ -294,16 +291,33 @@ def _prompt_text(path: str) -> str | None:
     return p.read_text(encoding="utf-8").split("# User prompt", 1)[-1].strip() if p and p.exists() else None
 
 
-def job_view(conn, cfg, profile, learned, row: dict, today: date, day: str | None = None) -> dict | None:
+def job_view(conn, cfg, profile, learned, row: dict, today: date, full: bool = True) -> dict | None:
+    """One job on your list for the dashboard. `row` is a db.queue() or db.finished_on() row. With full=False,
+    only what its row in the list shows (marked `light`): a long list is sent that way past its first part,
+    and the dashboard asks for the rest of a job when you open it (api_job)."""
     job = db.get_listing(conn, row["job_id"])
     if job is None:
         return None
     form = db.get_form(conn, job["id"])
+    # why it ranks where it does today while it waits; the points it was picked with once it's done
+    pick = (db.ranking(conn, job["id"]) if row["status"] == "pending" else None) or db.get_pick(conn, job["id"])
+    readable = bool(form and form["ats"] != "page")
+    posted = datetime.fromtimestamp(job["date_posted"]).date() if job["date_posted"] else None
+    view = {
+        "id": job["id"], "position": row["position"], "status": row["status"], "company": job["company"],
+        "title": job["title"], "locations": job["locations"], "ats": job["ats"], "source": job["source"],
+        "url": (form or {}).get("apply_url") or job["url"], "posting_url": job["url"],
+        "age_days": (today - posted).days if posted else None, "first_assigned": row.get("first_assigned"),
+        "new": row.get("first_assigned") == today.isoformat(), "how": row.get("how") or "picked", "readable": readable,
+    }
+    if not full:
+        badge = pick and {"verdict": pick.get("verdict"), "score": pick.get("score"),
+                          "screen": {"fit": pick["screen"].get("fit")} if pick.get("screen") else None,
+                          "fit": {"coverage": (pick.get("fit") or {}).get("coverage")}}
+        return {**view, "pick": badge, "light": True, "questions": [], "plan": [], "prompt": None}
     answers = db.answers_for(conn, job["id"])
-    pick = db.get_pick(conn, job["id"])
     resolver = Resolver(profile, job, learned, db.current_answers(answers))
     questions, plan_rows = [], []
-    readable = bool(form and form["ats"] != "page")
     for f in map(Field.from_dict, (form or {}).get("fields") or []):
         res = resolver.resolve(f)
         plan_rows.append({"label": f.label, "required": f.required, "kind": res.kind,
@@ -322,15 +336,7 @@ def job_view(conn, cfg, profile, learned, row: dict, today: date, day: str | Non
     for q in questions:
         pf = (answers.get(q["qkey"]) or {}).get("prompt_file") or ""
         q["prompt"] = _prompt_text(pf) if "-redraft-" in pf else None
-    posted = datetime.fromtimestamp(job["date_posted"]).date() if job["date_posted"] else None
-    return {
-        "id": job["id"], "position": row["position"], "status": row["status"], "company": job["company"],
-        "title": job["title"], "locations": job["locations"], "ats": job["ats"], "source": job["source"],
-        "url": (form or {}).get("apply_url") or job["url"], "posting_url": job["url"],
-        "age_days": (today - posted).days if posted else None, "first_assigned": row.get("first_assigned"),
-        "carried": row.get("first_assigned") not in (None, day or today.isoformat()),
-        "pick": pick, "readable": readable, "questions": questions, "plan": plan_rows, "prompt": prompt,
-    }
+    return {**view, "pick": pick, "questions": questions, "plan": plan_rows, "prompt": prompt}
 
 
 HISTORY_KEYS = ("title", "company", "location", "start", "end", "description")
@@ -384,33 +390,26 @@ def health() -> dict:
     }
 
 
-def state(conn, day: str | None = None) -> dict:
-    """One day's list (today by default). Before today's list is built, today shows the jobs you
-    haven't finished from earlier days, since those are what today's run carries over first."""
+def state(conn) -> dict:
+    """Your list as it stands: the jobs waiting, best first, then the ones you finished today (so they can be
+    undone). `updated` says whether today's update has run: before it, the order is yesterday's."""
     cfg, profile, learned, today = load_config(), load_profile(), load_learned(), date.today()
-    view = day if day and day < today.isoformat() else today.isoformat()
-    rows = db.batch(conn, view)
-    preview = view == today.isoformat() and not rows
-    if preview:
-        rows = db.unfinished(conn, view)
-    jobs = [j for r in rows if (j := job_view(conn, cfg, profile, learned, r, today, view))]
+    key = today.isoformat()
+    rows = db.queue(conn) + db.finished_on(conn, key)
+    ahead = int(cfg.get("queue_size", 30))  # the part of the list sent in full; the rest as rows (see job_view)
+    jobs = [j for r in rows if (j := job_view(conn, cfg, profile, learned, r, today,
+                                               full=r["status"] != "pending" or r["position"] <= ahead))]
     secs = db.active_seconds(conn, [j["id"] for j in jobs])
-    daily = int(cfg["daily_count"])
-    fresh = 0
     for j in jobs:
         j["seconds"] = secs.get(j["id"], 0)
-        listed = [e for e in db.events_for(conn, j["id"]) if e["kind"] in ("picked", "carried", "added") and e["day"] == view]
-        j["how"] = "carried" if preview else (listed[0]["kind"] if listed else ("carried" if j["carried"] else "picked"))
-        if j["how"] != "carried":
-            fresh += 1
-        j["extra"] = j["how"] != "carried" and fresh > daily  # beyond the day's main list
+    waiting = sum(1 for j in jobs if j["status"] == "pending")
     return {
-        "date": view, "today": today.isoformat(), "preview": preview, "days": db.days(conn),
-        "daily_count": int(cfg["daily_count"]), "carry_days": int(cfg.get("carry_days", 3)), "next_run": SCHEDULE["next_run"],
-        "jobs": jobs, "done": sum(1 for j in jobs if j["status"] != "pending"),
+        "date": key, "today": key, "updated": db.get_meta(conn, "queue_day") == key,
+        "daily_count": int(cfg["daily_count"]), "queue_size": int(cfg.get("queue_size", 30)), "next_run": SCHEDULE["next_run"],
+        "jobs": jobs, "waiting": waiting, "done": len(jobs) - waiting,
         "unanswered": len(db.unanswered(conn)),
-        "excluded": json.loads(db.get_meta(conn, f"excluded:{view}") or "[]"),
-        "totals": db.counts(conn), "backlog": len(db.pending_before(conn, today.isoformat())),
+        "excluded": json.loads(db.get_meta(conn, f"excluded:{key}") or "[]"),
+        "totals": db.counts(conn),
         "last_fetch": db.get_meta(conn, "last_fetch"), "run": RUNNER.state(),
         "sources": json.loads(db.get_meta(conn, "source_stats") or "null"),
         "setup": {"missing": profile.missing(), "has_material": drafts.has_material(profile),
@@ -422,11 +421,11 @@ def state(conn, day: str | None = None) -> dict:
 # --- extension support ------------------------------------------------------------
 
 def match_job(conn, urls: list[str]) -> dict | None:
-    """The posting a page belongs to. Today's list first: one posting can be in the record twice (two feeds, or the
+    """The posting a page belongs to. Your list first: one posting can be in the record twice (two feeds, or the
     career site and its ATS), and the copy on your list is the one you're applying to."""
     urls = [u for u in urls if u and u.startswith("http")]
     keys = set().union(*map(sources.posting_keys, urls)) if urls else set()
-    for row in db.batch(conn, date.today().isoformat()):
+    for row in db.queue(conn) + db.finished_on(conn, date.today().isoformat()):
         form = db.get_form(conn, row["job_id"]) or {}
         job = db.get_listing(conn, row["job_id"])
         if job and keys & (sources.posting_keys(job["url"]) | sources.posting_keys(form.get("apply_url") or job["url"])):
@@ -697,19 +696,57 @@ class Handler(BaseHTTPRequestHandler):
 
     # dashboard API -------------------------------------------------------------
     def api_state(self):
-        day = (parse_qs(urlparse(self.path).query).get("day") or [""])[0]
         conn = db.connect()
         try:
-            self._json(state(conn, day if re.fullmatch(r"\d{4}-\d\d-\d\d", day) else None))
+            self._json(state(conn))
+        finally:
+            conn.close()
+
+    def api_job(self, job_id):
+        """One job on your list in full: what the dashboard asks for when you open a job sent as a row only."""
+        conn = db.connect()
+        try:
+            today = date.today()
+            row = next((r for r in db.queue(conn) + db.finished_on(conn, today.isoformat()) if r["job_id"] == job_id), None)
+            view = row and job_view(conn, load_config(), load_profile(), load_learned(), row, today)
+            if not view:
+                return self._json({"error": "that job isn't on your list any more"}, 404)
+            self._json({**view, "seconds": db.active_seconds(conn, [job_id]).get(job_id, 0)})
         finally:
             conn.close()
 
     def api_run_state(self):
         self._json(RUNNER.state())
 
+    def api_hackathons(self):
+        conn = db.connect()
+        try:
+            self._json(hackathons.view(conn, load_config(), date.today()))
+        finally:
+            conn.close()
+
+    def api_hackathons_refresh(self):
+        """Read the hackathon sites now, rather than waiting for the morning's run."""
+        def job(conn, cfg, profile):
+            hackathons.refresh(conn, cfg, date.today(), force=True, log=RUNNER.log)
+        started = RUNNER.start("look for hackathons", job)
+        self._json({"started": started, "run": RUNNER.state()})
+
+    def api_hackathon_status(self, hackathon_id):
+        status = self._jbody().get("status")
+        if status not in db.HACKATHON_STATUS:
+            return self._json({"error": "status is applied, passed or empty"}, 400)
+        conn = db.connect()
+        try:
+            found = db.set_hackathon_status(conn, hackathon_id, status)
+        finally:
+            conn.close()
+        self._json({"ok": found}, 200 if found else 404)
+
     def api_run(self):
         body = self._jbody()
-        started = RUNNER.start("re-pick today" if body.get("rebuild") else "more jobs" if body.get("more") else "refresh",
+        started = RUNNER.start("re-pick today's new postings" if body.get("rebuild") else "more jobs" if body.get("more")
+                               else "refresh" if body.get("refresh") else "update your list",
                                run_daily(more=int(body.get("more") or 0), refresh=bool(body.get("refresh")),
                                          rebuild=bool(body.get("rebuild"))))
         self._json({"started": started, "run": RUNNER.state()})
@@ -795,8 +832,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_postings(self):
         conn = db.connect()
         try:
-            today_ids = {r["job_id"] for r in db.batch(conn, date.today().isoformat())}
-            self._json(records.postings(conn, **self._filters(), today_ids=today_ids))
+            self._json(records.postings(conn, **self._filters()))
         finally:
             conn.close()
 
@@ -811,19 +847,20 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, body, "text/csv; charset=utf-8",
                    {"Content-Disposition": f'attachment; filename="jobapps-postings-{date.today().isoformat()}.csv"'})
 
-    def api_add_today(self, job_id):
-        """Put any posting on today's list (an extra on top of the daily ones): check it's open, read its form, draft."""
+    def api_add(self, job_id):
+        """Put any posting on your list, at the top (you chose it): check it's open, read its form, draft."""
         def job(conn, cfg, profile):
             listing = db.get_listing(conn, job_id)
             if listing is None:
                 raise ValueError("no such posting")
-            db.add_to_batch(conn, date.today().isoformat(), [job_id], how="added")
+            db.add_to_list(conn, date.today().isoformat(), [job_id], how="added")
             RUNNER.log(f"Added {listing['company']}: {listing['title']}")
             if not pipeline.still_open(conn, listing, RUNNER.log):
                 db.set_status(conn, job_id, "closed", "posting closed")
                 return
+            pipeline.rank_queue(conn, cfg, profile, date.today(), RUNNER.log)
             pipeline.prepare_drafts(conn, cfg, profile, date.today(), only=[job_id], log=RUNNER.log)
-        self._json({"started": RUNNER.start("add to today", job)})
+        self._json({"started": RUNNER.start("add to your list", job)})
 
     def api_memory(self):
         """Questions waiting for your answer, and every answer JobApps remembers."""
@@ -943,7 +980,7 @@ class Handler(BaseHTTPRequestHandler):
         if load_profile().get("files.resume") != "resume.pdf":
             config.update_profile({"files.resume": "resume.pdf"})
         profile = load_profile()
-        # Today's list was picked without this resume: re-pick the jobs you haven't started.
+        # Today's new postings were picked without this resume: pick them again, and rank the list by it.
         repicking = RUNNER.start("re-pick with your resume", run_daily(rebuild=True))
         self._json({"ok": True, "setup": setup_view(profile), "repicking": repicking})
 
@@ -983,7 +1020,7 @@ class Handler(BaseHTTPRequestHandler):
             profile = load_profile()
             resolver = Resolver(profile, job, load_learned(), db.current_answers(db.answers_for(conn, job["id"])))
             fields = body.get("fields") or []
-            in_batch = any(r["job_id"] == job["id"] for r in db.batch(conn, date.today().isoformat()))
+            in_batch = db.on_list(conn, job["id"], date.today().isoformat())  # the extension's name for "on your list"
             actions = plan.actions(resolver, fields)
             if fields:
                 db.note_unanswered(conn, unanswered_items(fields, actions), job["company"], job["id"])
@@ -1113,6 +1150,7 @@ ROUTES = [
     ("GET", r"/api/state", Handler.api_state),
     ("GET", r"/api/run", Handler.api_run_state),
     ("POST", r"/api/run", Handler.api_run),
+    ("GET", r"/api/job/(\w+)", Handler.api_job),
     ("POST", r"/api/job/(\w+)/status", Handler.api_status),
     ("POST", r"/api/job/(\w+)/answer", Handler.api_answer),
     ("POST", r"/api/job/(\w+)/redraft", Handler.api_redraft),
@@ -1120,7 +1158,10 @@ ROUTES = [
     ("GET", r"/api/history", Handler.api_history),
     ("GET", r"/api/postings", Handler.api_postings),
     ("GET", r"/api/postings\.csv", Handler.api_postings_csv),
-    ("POST", r"/api/postings/(\w+)/add", Handler.api_add_today),
+    ("POST", r"/api/postings/(\w+)/add", Handler.api_add),
+    ("GET", r"/api/hackathons", Handler.api_hackathons),
+    ("POST", r"/api/hackathons/refresh", Handler.api_hackathons_refresh),
+    ("POST", r"/api/hackathon/(\w+)/status", Handler.api_hackathon_status),
     ("POST", r"/api/job/(\w+)/opened", Handler.api_opened),
     ("GET", r"/api/stats", Handler.api_stats),
     ("GET", r"/api/memory", Handler.api_memory),

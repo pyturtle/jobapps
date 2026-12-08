@@ -1,10 +1,10 @@
 """Command line entry point. Run `ja <command> -h` for options.
 
   ja serve      run the dashboard + daily scheduler (open it from your other computer over Tailscale)
-  ja today      build (or show) today's batch, draft answers, write the report
-  ja apply [N]  fill today's jobs in a browser on this machine, one by one
+  ja today      update your list (new postings in, closed ones off, ranked for today), draft answers, write the report
+  ja apply [N]  fill the jobs at the top of your list in a browser on this machine, one by one
   ja done N     mark job N applied        ja skip N     drop job N
-  ja status     today's batch, backlog and totals
+  ja status     your list and totals
   ja explain N  why job N was picked and how each field will be filled
   ja redraft N  throw away job N's drafted answers and draft again
   ja skills     what the fit check reads from your resume
@@ -23,7 +23,7 @@ import webbrowser
 from datetime import date, datetime
 from pathlib import Path
 
-from jobapps import config, db, drafts, fit, llm, notes, picker, pipeline, report
+from jobapps import config, db, drafts, fit, hackathons, llm, notes, picker, pipeline, report
 from jobapps.config import (BROWSER_PROFILE_DIR, CONFIG_PATH, DATA_DIR, PROFILE_PATH, load_config,
                             load_learned, load_profile)
 from jobapps.forms import Field
@@ -60,20 +60,26 @@ def open_file(path: Path) -> None:
         webbrowser.open(path.as_uri())
 
 
-def print_batch(conn, today: date) -> None:
-    rows = db.batch(conn, today.isoformat())
-    log(f"\nToday ({today.isoformat()}): {sum(r['status'] != 'pending' for r in rows)} of {len(rows)} done")
-    for r in rows:
+def print_list(conn, cfg, today: date) -> None:
+    """The top of your list (the next `daily_count` to apply to) and what you finished today."""
+    rows, done = db.queue(conn), db.finished_on(conn, today.isoformat())
+    top = int(cfg["daily_count"])
+    log(f"\nYour list ({today.isoformat()}): {len(rows)} waiting, {sum(r['status'] == 'applied' for r in done)} applied today")
+    for r in rows[:top] + done:
         job = db.get_listing(conn, r["job_id"]) or {}
-        pick = db.get_pick(conn, r["job_id"]) or {}
+        pick = db.ranking(conn, r["job_id"]) or db.get_pick(conn, r["job_id"]) or {}
         tag = f" [{pick['verdict']}]" if pick.get("verdict") not in (None, "unknown") else ""
-        log(f"  {r['position']}. {STATUS_MARK.get(r['status'], '[?]')} {job.get('company')} - {job.get('title')}"
+        number = f"{r['position']:>3}." if r["status"] == "pending" else "    "
+        log(f"  {number} {STATUS_MARK.get(r['status'], '[?]')} {job.get('company')} - {job.get('title')}"
             f"  ({job.get('ats')}){tag}")
+    if len(rows) > top:
+        log(f"       ...and {len(rows) - top} more waiting after those, in the dashboard")
 
 
 def resolve_ref(conn, today: date, ref: str) -> dict | None:
-    if ref.isdigit() and len(ref) <= 2:
-        for row in db.batch(conn, today.isoformat()):
+    """A job by its number on your list, or by the start of its listing id."""
+    if ref.isdigit() and len(ref) <= 3:
+        for row in db.queue(conn):
             if row["position"] == int(ref):
                 return db.get_listing(conn, row["job_id"])
         return None
@@ -85,7 +91,7 @@ def resolve_ref(conn, today: date, ref: str) -> dict | None:
 def cmd_today(args, conn, cfg, profile, today):
     path = pipeline.run_daily(conn, cfg, profile, today, refresh=args.refresh, more=args.more,
                               draft=not args.no_draft, fetch_listings=not args.no_fetch, log=log)
-    print_batch(conn, today)
+    print_list(conn, cfg, today)
     if missing := profile.missing():
         log(f"\nprofile.yaml still needs: {', '.join(missing)}")
     log(f"\nReport: {path}\nNext:   ja apply   (or open the dashboard: ja serve)")
@@ -112,17 +118,16 @@ def cmd_apply(args, conn, cfg, profile, today):
         for ref in args.refs:
             job = resolve_ref(conn, today, ref)
             if job is None:
-                log(f"No job '{ref}' in today's batch (use a number from `ja status` or a listing id).")
+                log(f"No job '{ref}' on your list (use a number from `ja status` or a listing id).")
                 return 1
             jobs.append(job)
-        in_batch = {r["job_id"] for r in db.batch(conn, today.isoformat())}
-        db.add_to_batch(conn, today.isoformat(), [j["id"] for j in jobs if j["id"] not in in_batch], how="added")
+        db.add_to_list(conn, today.isoformat(), [j["id"] for j in jobs], how="added")  # ones already on it stay as they are
     else:
-        rows = [r for r in db.batch(conn, today.isoformat()) if r["status"] == "pending"]
+        rows = db.queue(conn)[:int(cfg["daily_count"])]
         if not rows:
-            log("Nothing pending today. Run `ja today` (or `ja today --more 3` for extra).")
+            log("Nothing waiting on your list. Run `ja today` (or `ja today --more 3` for more).")
             return 0
-        jobs = [db.get_listing(conn, r["job_id"]) for r in rows]
+        jobs = [j for r in rows if (j := db.get_listing(conn, r["job_id"]))]
     if missing := profile.missing():
         log(f"Note: profile.yaml is missing {', '.join(missing)}; those fields will be left for you.")
     results = filler.run(conn, cfg, profile, jobs, today, log)
@@ -130,7 +135,7 @@ def cmd_apply(args, conn, cfg, profile, today):
         if outcome in ("applied", "skipped"):
             db.set_status(conn, job_id, outcome)
     report.build(conn, cfg, profile, today)
-    print_batch(conn, today)
+    print_list(conn, cfg, today)
     return 0
 
 
@@ -146,11 +151,9 @@ def _set_status(args, conn, cfg, profile, today, status):
 
 
 def cmd_status(args, conn, cfg, profile, today):
-    print_batch(conn, today)
-    backlog = db.pending_before(conn, today.isoformat())
+    print_list(conn, cfg, today)
     totals = db.counts(conn)
-    log(f"\nBacklog from earlier days: {len(backlog)}")
-    log("All time: " + (", ".join(f"{k} {v}" for k, v in sorted(totals.items())) if totals else "nothing yet"))
+    log("\nAll time: " + (", ".join(f"{k} {v}" for k, v in sorted(totals.items())) if totals else "nothing yet"))
     log(f"Last fetch: {db.get_meta(conn, 'last_fetch') or 'never'}")
     excluded = json.loads(db.get_meta(conn, f"excluded:{today.isoformat()}") or "[]")
     if excluded:
@@ -167,9 +170,11 @@ def cmd_explain(args, conn, cfg, profile, today):
     log(f"{job['company']} - {job['title']}  [{job['id']}]\n{job['url']}")
     log(f"locations: {', '.join(job['locations'])}  terms: {', '.join(job['terms']) or '-'}  "
         f"category: {job['category'] or '-'}  source: {job['source']}")
-    pick = db.get_pick(conn, job["id"])
+    ranked = db.ranking(conn, job["id"]) if db.get_status(conn, job["id"]) == "pending" else None
+    pick = ranked or db.get_pick(conn, job["id"])  # a waiting job: its points as of the last ranking
     if pick:
-        log(f"\nPicked with score {pick['score']} ({pick['verdict']}{', reach' if pick.get('reach') else ''}):")
+        log(f"\n{'On your list with' if ranked else 'Picked with'} score {pick['score']} "
+            f"({pick['verdict']}{', reach' if pick.get('reach') else ''}):")
         for r in pick["stage1"] + pick["fit"]["points"]:
             log(f"   {r}")
         if pick["fit"]["matched"] or pick["fit"]["missing"]:
@@ -229,7 +234,7 @@ def cmd_recheck(args, conn, cfg, profile, today):
     for b in back:
         log(f"  {b['company']} - {b['title'][:50]}: was {b['reason'][:80]}")
     log(f"{len(back)} ruled-out posting(s) pass today's rules" +
-        ("; nothing changed (dry run)." if args.dry_run else " and are back in the running for the next daily list."))
+        ("; nothing changed (dry run)." if args.dry_run else " and are back in the running for your list."))
 
 
 def cmd_fetch(args, conn, cfg, profile, today):
@@ -266,6 +271,26 @@ def cmd_notes(args, conn, cfg, profile, today):
     return 0
 
 
+def cmd_hackathons(args, conn, cfg, profile, today):
+    if args.refresh and not hackathons.refresh(conn, cfg, today, force=True, log=log):
+        log("Hackathons are off, or no places or sources are set: see `hackathons` in config.yaml.")
+        return 1
+    v = hackathons.view(conn, cfg, today)
+    rows = [r for r in v["rows"] if args.all or (r["status"] != "passed" and (r["big"] or r["status"]))]
+    if not rows:
+        log("No big hackathons on file in your places yet. Run: ja hackathons --refresh (--all shows the small ones too)")
+        return 0
+    for r in rows:
+        mark = {"applied": "applied", "passed": "passed"}.get(r["status"], "" if r["big"] else "left out")
+        size = f"{r['size']:,} people" if r["size"] else "size not given"
+        log(f"{mark:<9}{r['when']:<34} {r['name'][:60]}  ({r['place'] or r['area']}; {size})")
+        log(f"{'':9}{r['url']}")
+    left = sum(1 for r in v["rows"] if not r["big"] and not r["status"])
+    if left and not args.all:
+        log(f"{left} smaller or unsized ones left out: ja hackathons --all")
+    return 0
+
+
 def cmd_doctor(args, conn, cfg, profile, today):
     missing = profile.missing()
     log(f"profile.yaml: {'complete' if not missing else 'missing ' + ', '.join(missing)}")
@@ -293,19 +318,19 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("serve", help="dashboard + daily scheduler")
     p.add_argument("--port", type=int, default=None)
-    p = sub.add_parser("today", help="build/show today's batch and report")
-    p.add_argument("--more", type=int, default=0, help="add N more jobs to today's batch")
-    p.add_argument("--refresh", action="store_true", help="re-fetch listings and re-read today's forms")
+    p = sub.add_parser("today", help="update your list for today and write the report")
+    p.add_argument("--more", type=int, default=0, help="add N more jobs to your list, whatever it holds")
+    p.add_argument("--refresh", action="store_true", help="re-fetch listings and ask again whether each waiting posting is open")
     p.add_argument("--no-fetch", action="store_true")
     p.add_argument("--no-draft", action="store_true")
     p.add_argument("--open", action="store_true", help="open the HTML report")
-    p = sub.add_parser("apply", help="fill today's pending jobs in a browser on this machine")
-    p.add_argument("refs", nargs="*", help="job numbers from `ja status` or listing ids; default: all pending today")
+    p = sub.add_parser("apply", help="fill the jobs at the top of your list in a browser on this machine")
+    p.add_argument("refs", nargs="*", help="job numbers from `ja status` or listing ids; default: the next daily_count")
     for name, help_ in (("done", "mark applied"), ("skip", "drop from your list")):
         p = sub.add_parser(name, help=help_)
         p.add_argument("refs", nargs="+")
         p.add_argument("--note")
-    sub.add_parser("status", help="today's batch, backlog, totals")
+    sub.add_parser("status", help="your list and totals")
     p = sub.add_parser("explain", help="why a job was picked and how its fields resolve")
     p.add_argument("ref")
     p = sub.add_parser("redraft", help="re-draft a job's answers")
@@ -314,13 +339,16 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("recheck", help="put back ruled-out postings that today's rules would let through")
     p.add_argument("--dry-run", action="store_true", help="only show them")
     sub.add_parser("fetch", help="refresh listings")
-    sub.add_parser("report", help="rebuild and open today's HTML report")
+    sub.add_parser("report", help="rebuild and open the HTML report of your list")
     p = sub.add_parser("history", help="recent applications")
     p.add_argument("--limit", type=int, default=30)
     p = sub.add_parser("notes", help="the files and pages read with background.md")
     p.add_argument("--refresh", action="store_true", help="fetch the pages now instead of waiting for the daily run")
     p.add_argument("--copy", metavar="FILE", help="use this file as the copy of a page (a local build of the site, say)")
     p.add_argument("--page", metavar="URL", help="which page --copy is for, when `notes` lists more than one")
+    p = sub.add_parser("hackathons", help="hackathons coming up in your places (the dashboard's Hackathons tab)")
+    p.add_argument("--refresh", action="store_true", help="read the sites now instead of waiting for the daily run")
+    p.add_argument("--all", action="store_true", help="the ones left out as small, and the ones you passed on, too")
     sub.add_parser("doctor", help="check your setup")
     args = ap.parse_args(argv)
     if not args.cmd:
@@ -333,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "serve": cmd_serve, "today": cmd_today, "apply": cmd_apply, "status": cmd_status, "explain": cmd_explain,
         "redraft": cmd_redraft, "skills": cmd_skills, "recheck": cmd_recheck, "fetch": cmd_fetch, "report": cmd_report,
-        "history": cmd_history, "notes": cmd_notes, "doctor": cmd_doctor,
+        "history": cmd_history, "notes": cmd_notes, "hackathons": cmd_hackathons, "doctor": cmd_doctor,
         "done": lambda *a: _set_status(*a, "applied"), "skip": lambda *a: _set_status(*a, "skipped"),
     }
     try:

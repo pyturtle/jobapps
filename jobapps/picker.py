@@ -89,8 +89,53 @@ def _located(rule: dict, location: str) -> bool:
     return bool(re.search(rule["pattern"], location, re.I)) if rule.get("pattern") else bool(rule.get("in"))
 
 
+def recency(age: int, s: dict, f: dict | None = None) -> int:
+    """Points for how new a posting is. With `recency_half_life_days` they halve every that many days: most
+    applications arrive in a posting's first days, so those days count for the most, a posting two weeks old
+    for a quarter of that and one a month old for next to nothing. Without it, the older straight line:
+    `recency_per_day` off for each day.
+    Given the filters `f`, a posting past `stale_after_days` also loses `recency_stale_per_week` points for each
+    further week (up to `max_age_days`), so that among old postings the older one still ranks lower."""
+    half = float(s.get("recency_half_life_days") or 0)
+    if half > 0:
+        pts = round(s["recency_max"] * 0.5 ** (age / half))
+    else:
+        pts = max(0, s["recency_max"] - s.get("recency_per_day", 1) * age)
+    per_week = float(s.get("recency_stale_per_week") or 0)
+    if f and per_week:
+        late = min(age, int(f.get("max_age_days", 90))) - int(f.get("stale_after_days", 21))
+        pts -= round(max(0, late) / 7 * per_week)
+    return pts
+
+
+def points(l: dict, cfg: dict, today: date) -> tuple[int, list[str]]:
+    """A listing's score from what the feed says about it, as of `today`, and the reason for each point. The
+    filters aren't asked: a posting already on your list is ranked by this whether or not they'd still pass it."""
+    s = cfg["scoring"]
+    age = age_days(l, today)
+    locs = l["locations"] or []
+    out: list[tuple[int, str]] = [(recency(age, s, cfg["filters"]), f"posted {age}d ago" if age < 999 else "no posting date")]
+    out.append((s["ats"].get(l["ats"], s["ats"].get("other", 0)), f"{l['ats']} form"))
+    out.append((s["categories"].get(l["category"], 0), f"category {l['category']}"))
+    term_pts = [(s["terms"][t], f"term {t}") for t in l["terms"] or [] if t in s["terms"]]
+    if term_pts:
+        out.append(max(term_pts))
+    for rule in s["locations"]:  # first matching rule wins; order them best-first
+        if any(_located(rule, x) for x in locs):
+            out.append((rule["points"], rule.get("label") or f"location ~ {rule['pattern']}"))
+            break
+    for rule in s["title_keywords"]:
+        if re.search(rule["pattern"], l["title"], re.I):
+            out.append((rule["points"], rule.get("label") or f"title ~ {rule['pattern']}"))
+    fav = s["favorite_companies"]
+    if named(l["company"], fav.get("names")):
+        out.append((fav.get("points", 0), "favorite company"))
+    out = [(p, why) for p, why in out if p]
+    return sum(p for p, _ in out), [f"{p:+d} {why}" for p, why in out]
+
+
 def evaluate(l: dict, cfg: dict, today: date) -> Verdict:
-    f, s = cfg["filters"], cfg["scoring"]
+    f = cfg["filters"]
     age = age_days(l, today)
     locs = l["locations"] or []
 
@@ -116,28 +161,8 @@ def evaluate(l: dict, cfg: dict, today: date) -> Verdict:
     if f["location_exclude"] and locs and all(_match(f["location_exclude"], x) for x in locs):
         return Verdict(False, "all locations excluded")
 
-    points: list[tuple[int, str]] = []
-    points.append((max(0, s["recency_max"] - s["recency_per_day"] * age), f"posted {age}d ago"))
-    ats = s["ats"].get(l["ats"], s["ats"].get("other", 0))
-    points.append((ats, f"{l['ats']} form"))
-    points.append((s["categories"].get(l["category"], 0), f"category {l['category']}"))
-    term_pts = [(s["terms"][t], f"term {t}") for t in l["terms"] if t in s["terms"]]
-    if term_pts:
-        points.append(max(term_pts))
-    for rule in s["locations"]:  # first matching rule wins; order them best-first
-        if any(_located(rule, x) for x in locs):
-            points.append((rule["points"], rule.get("label") or f"location ~ {rule['pattern']}"))
-            break
-    for rule in s["title_keywords"]:
-        if re.search(rule["pattern"], l["title"], re.I):
-            points.append((rule["points"], rule.get("label") or f"title ~ {rule['pattern']}"))
-    fav = s["favorite_companies"]
-    if named(l["company"], fav.get("names")):
-        points.append((fav.get("points", 0), "favorite company"))
-
-    points = [(p, why) for p, why in points if p]
-    return Verdict(True, score=sum(p for p, _ in points),
-                   reasons=[f"{p:+d} {why}" for p, why in points])
+    score, reasons = points(l, cfg, today)
+    return Verdict(True, score=score, reasons=reasons)
 
 
 def sort_key(item: tuple[dict, Verdict]):

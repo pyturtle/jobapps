@@ -1,4 +1,5 @@
-"""Render today's batch as one self-contained HTML page (reports/YYYY-MM-DD.html)."""
+"""Render the top of your list, and what you finished today, as one self-contained HTML page
+(reports/YYYY-MM-DD.html)."""
 from __future__ import annotations
 
 from datetime import date
@@ -76,7 +77,7 @@ def _job_html(conn, pos: int, row: dict, job: dict, form: dict | None, answers: 
               cfg: dict, today: date, learned: list) -> str:
     e = escape
     status = row["status"]
-    pick = db.get_pick(conn, job["id"])
+    pick = (db.ranking(conn, job["id"]) if status == "pending" else None) or db.get_pick(conn, job["id"])
     verdict = picker.evaluate(job, cfg, today)
     if pick:
         verdict.score = pick["score"]
@@ -90,13 +91,13 @@ def _job_html(conn, pos: int, row: dict, job: dict, form: dict | None, answers: 
         f"posted {'today' if age == 0 else f'{age}d ago'}" if age < 999 else "",
         f"{e(job['ats'])} form",
     ) if x)
-    out = [f'<article class="{e(status)}" id="job-{pos}">',
-           '<div class="head">', f'<span class="num">{pos}</span>',
+    out = [f'<article class="{e(status)}" id="job-{e(job["id"])}">',
+           '<div class="head">', f'<span class="num">{pos or "&check;"}</span>',
            f'<div><h2>{e(job["company"])}</h2><p class="title">{e(job["title"])}</p><p class="meta">{meta}</p></div>',
            f'<span class="status {e(status)}">{STATUS_LABEL.get(status, e(status))}</span>', '</div>',
            '<div class="actions">',
            f'<a class="btn" href="{e((form or {}).get("apply_url") or job["url"])}" target="_blank" rel="noopener">Open posting</a>',
-           f'<code id="cmd-{pos}">ja apply {pos}</code>{_copy(f"cmd-{pos}")}', '</div>']
+           *([f'<code id="cmd-{pos}">ja apply {pos}</code>{_copy(f"cmd-{pos}")}'] if pos else []), '</div>']
     if verdict.reasons:
         out.append(f'<details><summary>Why this one &middot; score {verdict.score}</summary><ul class="why">'
                    + "".join(f"<li>{e(r)}</li>" for r in verdict.reasons) + "</ul></details>")
@@ -107,14 +108,14 @@ def _job_html(conn, pos: int, row: dict, job: dict, form: dict | None, answers: 
     questions = [(f, r) for f, r in plan if r.kind == "draft"]
 
     if form is None:
-        out.append('<p class="note">This ATS can\'t be read ahead of time. Questions are read and drafted when you run '
-                   f'<code>ja apply {pos}</code>.</p>')
+        out.append('<p class="note">This ATS can\'t be read ahead of time. Questions are read and drafted once its form '
+                   'is open.</p>')
     if questions:
         out.append(f"<h3>Questions to answer &middot; {len(questions)}</h3>")
         prompt_file = None
         for i, (f, r) in enumerate(questions, 1):
             meta_q = " &middot; ".join(x for x in (e(length_limit(f)), "required" if f.required else "optional") if x)
-            aid = f"a-{pos}-{i}"
+            aid = f"a-{job['id']}-{i}"
             out.append(f'<div class="qa"><p class="q">{e(f.label)}<small>{meta_q}</small></p>')
             if r.value:
                 out.append(f'<p class="a" id="{aid}">{e(r.value)}</p>{_copy(aid)}')
@@ -126,7 +127,7 @@ def _job_html(conn, pos: int, row: dict, job: dict, form: dict | None, answers: 
         if prompt_file and Path(prompt_file).exists():
             text = Path(prompt_file).read_text(encoding="utf-8")
             user_part = text.split("# User prompt", 1)[-1].strip()
-            pid = f"p-{pos}"
+            pid = f"p-{job['id']}"
             out.append(f'<details><summary>Prompt used (system prompt + background are in '
                        f'{e(Path(prompt_file).name)})</summary>{_copy(pid)}<pre id="{pid}">{e(user_part)}</pre></details>')
     elif form is not None:
@@ -149,7 +150,8 @@ def _job_html(conn, pos: int, row: dict, job: dict, form: dict | None, answers: 
 
 
 def build(conn, cfg: dict, profile: Profile, today: date) -> Path:
-    rows = db.batch(conn, today.isoformat())
+    waiting, finished = db.queue(conn), db.finished_on(conn, today.isoformat())
+    rows = waiting[:int(cfg["daily_count"])] + finished   # the next ones to apply to, then what you did today
     learned = load_learned()
     jobs_html = []
     for row in rows:
@@ -158,7 +160,7 @@ def build(conn, cfg: dict, profile: Profile, today: date) -> Path:
             continue
         jobs_html.append(_job_html(conn, row["position"], row, job, db.get_form(conn, job["id"]),
                                    db.answers_for(conn, job["id"]), profile, cfg, today, learned))
-    done = sum(1 for r in rows if r["status"] in ("applied", "skipped", "closed"))
+    applied = sum(1 for r in finished if r["status"] == "applied")
     bar = "".join(f'<span class="{"done" if r["status"] == "applied" else "skip" if r["status"] != "pending" else ""}"></span>'
                   for r in rows)
     totals = db.counts(conn)
@@ -169,14 +171,15 @@ def build(conn, cfg: dict, profile: Profile, today: date) -> Path:
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Job Apps {today.isoformat()}</title><style>{CSS}</style></head>
 <body><main>
-<header><h1>Today's {len(rows)} applications</h1>
-<p>{today.strftime('%A, %B %d, %Y').replace(' 0', ' ')} &middot; {done} of {len(rows)} done &middot;
-{totals.get('applied', 0)} applied all time</p></header>
+<header><h1>Your list: {len(waiting)} waiting</h1>
+<p>{today.strftime('%A, %B %d, %Y').replace(' 0', ' ')} &middot; {applied} applied today &middot;
+{totals.get('applied', 0)} applied all time &middot; the next {min(len(waiting), int(cfg["daily_count"]))} are below, best first</p></header>
 <div class="progress">{bar}</div>
-<div class="how">Run <code>ja apply</code> to open each one in the browser, already filled in.
+<div class="how">What you don't get to today stays on the list and is ranked again tomorrow.
+Run <code>ja apply</code> to open each one in the browser, already filled in.
 Blue outlines are drafted answers to read and edit; red ones need you. You submit; it never does.
 Mark one done by hand with <code>ja done 2</code>, or drop it with <code>ja skip 2</code>.{warn}</div>
-{"".join(jobs_html) or '<p class="note">No jobs in today\'s batch. Check config.yaml filters and run <code>ja today</code>.</p>'}
+{"".join(jobs_html) or '<p class="note">Nothing on your list. Check config.yaml filters and run <code>ja today</code>.</p>'}
 </main><script>{JS}</script></body></html>"""
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     path = REPORTS_DIR / f"{today.isoformat()}.html"

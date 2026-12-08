@@ -101,8 +101,8 @@ def test_old_postings_need_a_good_verified_fit(tmp_path, monkeypatch):
         for j, _ in items if j["id"] in fits})
     cfg = load_config()
     cfg["daily_count"] = 10
-    pipeline.build_batch(conn, cfg, Profile({}), TODAY, log=lambda *a: None)
-    picked = {r["job_id"] for r in db.batch(conn, TODAY.isoformat())}
+    pipeline.build_queue(conn, cfg, Profile({}), TODAY, log=lambda *a: None)
+    picked = set(db.picked_on(conn, TODAY.isoformat()))
     assert picked == {"fresh", "old-good"}
     ruled_out = {e["id"]: e["reason"] for e in __import__("json").loads(db.get_meta(conn, f"excluded:{TODAY}"))}
     assert "only a stretch fit" in ruled_out["old-weak"]
@@ -122,7 +122,7 @@ def test_screens_go_to_companies_outside_their_cooldown_first(tmp_path, monkeypa
     conn = db.connect(tmp_path / "t.db")
     db.upsert_listings(conn, [listing("had", "Acme"), {**listing("acme-2", "Acme"), "title": "Software Developer Intern"},
                               listing("zeta", "Zeta")], False)
-    db.add_to_batch(conn, "2026-10-30", ["had"])
+    db.add_to_list(conn, "2026-10-30", ["had"])
     db.set_status(conn, "had", "applied")
     monkeypatch.setattr(pipeline, "still_open", lambda conn, job, log=print: True)
     monkeypatch.setattr(pipeline, "description_for", lambda conn, job: POSTING)
@@ -135,6 +135,6 @@ def test_screens_go_to_companies_outside_their_cooldown_first(tmp_path, monkeypa
         for j, _ in items})
     cfg = load_config()
     cfg["daily_count"], cfg["screen"]["top"] = 1, 1
-    pipeline.build_batch(conn, cfg, Profile({}), TODAY, log=lambda *a: None)
+    pipeline.build_queue(conn, cfg, Profile({}), TODAY, log=lambda *a: None)
     assert screened == ["zeta"]
-    assert [r["job_id"] for r in db.batch(conn, TODAY.isoformat())] == ["zeta"]
+    assert db.picked_on(conn, TODAY.isoformat()) == ["zeta"]

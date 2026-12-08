@@ -35,11 +35,11 @@ function setTab(tab) {
   if (tab === 'setup') loadSetup();
   if (tab === 'history') loadHistory();
   if (tab === 'postings') loadPostings();
+  if (tab === 'hackathons') loadHackathons();
 }
 
-// ---------------------------------------------------------------- today
+// ---------------------------------------------------------------- your list
 
-let viewDay = null;          // an earlier day's list, or null for today
 let loadSeq = 0;
 
 async function loadState() {
@@ -48,7 +48,7 @@ async function loadState() {
   const seq = ++loadSeq;
   let s;
   try {
-    s = await api(`/api/state${viewDay ? `?day=${viewDay}` : ''}`);
+    s = await api('/api/state');
   } catch (e) {
     if (seq !== loadSeq) return;
     // A list already on screen stays there, with whatever you've typed in it
@@ -56,19 +56,36 @@ async function loadState() {
     else $('#tab-today').innerHTML = `<div class="empty"><h2>Can't reach your JobApps server</h2><p>${h(e.message)}. Check that Tailscale is on.</p></div>`;
     return;
   }
-  if (seq !== loadSeq) return; // a newer request (e.g. you clicked to another day) wins
+  if (seq !== loadSeq) return; // a newer request wins
   STATE = s;
   keepUnsaved();
-  if (s.date === s.today) viewDay = null;
   const fresh = !prev || prev.date !== s.date;
   const now = fresh ? null : s.jobs.find((j) => j.id === openJob);
-  // New day shown, gone from the list, or the extension just marked it applied: move on to the next one.
+  // A new day, gone from the list, or the extension just marked it applied: move on to the next one.
   if (fresh || (openJob && !now) || (was && now && was.status === 'pending' && now.status !== 'pending')) {
     openJob = ((now && nextPending(now.id)) || STATE.jobs.find((j) => j.status === 'pending') || {}).id || null;
   }
   render();
   renderRun(STATE.run);
   if (STATE.run.running) startPolling();
+  if (openJob) loadJob(openJob);
+}
+
+// A long list arrives in full only for its first part: the jobs after that come as rows (`light`), and the rest
+// of one (its answers, why it fits, the autofill plan) is fetched when you open it.
+async function loadJob(id) {
+  const job = STATE && STATE.jobs.find((j) => j.id === id);
+  if (!job || !job.light) return;
+  try {
+    const full = await api(`/api/job/${encodeURIComponent(id)}`);
+    const at = STATE.jobs.findIndex((j) => j.id === id);
+    if (at < 0 || !STATE.jobs[at].light) return;
+    STATE.jobs[at] = { ...full, position: STATE.jobs[at].position, status: STATE.jobs[at].status };
+    keepUnsaved();
+    render();
+  } catch (e) {
+    toast(`Couldn't load that job: ${e.message}`);
+  }
 }
 
 function render() {
@@ -94,45 +111,25 @@ function shortDate(iso) {
   return new Date(`${iso.slice(0, 10)}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
-function dayTitle(s) {
-  const back = Math.round((new Date(`${s.today}T12:00:00`) - new Date(`${s.date}T12:00:00`)) / 864e5);
-  if (back === 0) return 'Today\'s applications';
-  if (back === 1) return 'Yesterday\'s applications';
-  if (back < 7) return `${new Date(`${s.date}T12:00:00`).toLocaleDateString(undefined, { weekday: 'long' })}'s applications`;
-  return 'Earlier applications';
-}
-
+// One running list: the jobs waiting, best first as ranked this morning, then what you finished today. Nothing
+// leaves it because a day went by; the top `daily_count` are "Up next" and the rest follow in order.
 function todayHTML(s) {
-  const jobs = s.jobs;
-  const isToday = s.date === s.today;
-  const pending = jobs.filter((j) => j.status === 'pending' && j.how !== 'carried').length;  // the day's own picks
+  const waiting = s.jobs.filter((j) => j.status === 'pending');
+  const finished = s.jobs.filter((j) => j.status !== 'pending');
+  const appliedToday = finished.filter((j) => j.status === 'applied');
   const applied = (s.totals && s.totals.applied) || 0;
   const busy = s.run.running ? 'disabled' : '';
-  const dates = [...new Set([s.today, ...s.days.map((d) => d.date)])].sort();
-  const at = dates.indexOf(s.date);
-  const prev = dates[at - 1];
-  const next = dates[at + 1];
-  const nav = [
-    prev ? `<button class="btn" data-day="${h(prev)}" title="Open the list from ${h(dateLabel(prev))}">‹ ${h(shortDate(prev))}</button>` : '',
-    next ? `<button class="btn" data-day="${h(next)}">${h(next === s.today ? 'Today' : shortDate(next))} ›</button>` : '',
-  ].join('');
+  const top = Math.max(1, Number(s.daily_count) || 10);
+  const next = waiting.slice(0, top);
+  const later = waiting.slice(top);
+  const spent = appliedToday.reduce((n, j) => n + (j.seconds || 0), 0);
   const out = [];
-  // The day's main list (daily_count) and anything you added on top of it.
-  const main = jobs.filter((j) => !j.extra && j.how !== 'carried');
-  const extras = jobs.filter((j) => j.extra);
-  const carried = jobs.filter((j) => j.how === 'carried');
-  const doneOf = (list) => list.filter((j) => j.status !== 'pending').length;
-  const counted = main.length ? main : carried;  // a list with no new picks yet: count what's carried
-  const spent = jobs.reduce((n, j) => n + (j.seconds || 0), 0);
-  out.push(`<div class="day"><div><p class="date">${h(dateLabel(s.date))}</p><h1>${h(dayTitle(s))}</h1></div>
-    <div class="actions">${nav}
-      ${isToday && !s.preview && jobs.length ? `${moreHTML(busy)}
-      <button class="btn quiet" data-run="refresh" ${busy} title="Fetch new postings and re-read today's forms">Refresh</button>` : ''}
+  out.push(`<div class="day"><div><p class="date">${h(dateLabel(s.today))}</p><h1>Your list</h1></div>
+    <div class="actions">${waiting.length ? `${moreHTML(busy)}
+      <button class="btn quiet" data-run="refresh" ${busy} title="Fetch new postings and check that every posting on your list is still open">Refresh</button>` : ''}
     </div>
-    ${jobs.length && !s.preview ? `<div class="tally"><div class="steps" aria-hidden="true">${counted.map((j) => `<span class="${h(j.status)}"></span>`).join('')}
-      ${extras.length ? `<i class="gap"></i>${extras.map((j) => `<span class="${h(j.status)} xtra"></span>`).join('')}` : ''}</div>
-      <span class="count">${doneOf(counted)} of ${counted.length} done${extras.length ? ` <small>+ ${doneOf(extras)} of ${extras.length} extra</small>` : ''}
-        <small>&nbsp; ${spent ? `${duration(spent)} today, ` : ''}${applied} applied so far</small></span></div>` : ''}
+    ${s.jobs.length ? `<div class="tally"><span class="count">${waiting.length} to apply to
+      <small>&nbsp; ${appliedToday.length ? `${appliedToday.length} applied today${spent ? ` in ${duration(spent)}` : ''}, ` : ''}${applied} applied so far</small></span></div>` : ''}
   </div>`);
 
   const setup = s.setup;
@@ -143,7 +140,7 @@ function todayHTML(s) {
     out.push(`<div class="banner"><span>To match picks and answers to you, ${h(bits.join(' and '))} in Setup.</span>
       <button class="btn small" data-tab-go="setup">Open Setup</button></div>`);
   }
-  if (isToday && s.unanswered) {
+  if (s.unanswered) {
     const many = s.unanswered > 1;
     out.push(`<div class="banner info"><span>${s.unanswered} question${many ? 's' : ''} on application forms JobApps couldn't answer. Answer ${many ? 'them' : 'it'} once and ${many ? "they're" : "it's"} filled in for you from now on.</span>
       <button class="btn small" data-goto="answers">Answer now</button></div>`);
@@ -153,47 +150,51 @@ function todayHTML(s) {
   if (s.claude_failing) out.push(`<div class="banner bad"><span>Claude calls are failing on your server (${h(s.claude_failing)}). Run <code>claude</code> once on the PC to sign in again.</span></div>`);
 
   const when = s.next_run && s.next_run.startsWith(s.today) ? `at ${s.next_run.slice(11, 16)}` : 'this morning';
-  if (s.preview && jobs.length) {
-    out.push(`<div class="banner info"><span>Today's new picks arrive ${h(when)}. Until then, here ${jobs.length > 1 ? `are the ${jobs.length} jobs` : 'is the job'} you haven't finished from earlier days. Unfinished jobs go on today's list first.</span>
-      <button class="btn small" data-run="today" ${busy}>Build today's list now</button></div>`);
-  } else if (!isToday && pending) {
-    out.push(`<p class="note">Jobs you haven't finished here carry over to today's list, up to ${s.daily_count} a day.</p>`);
+  if (!s.updated && !s.run.running && waiting.length) {
+    out.push(`<div class="banner info"><span>Today's update runs ${h(when)}: new postings join, closed ones leave and the list is ranked again. Until then this is yesterday's order.</span>
+      <button class="btn small" data-run="today" ${busy}>Update now</button></div>`);
   }
-  if (!jobs.length) {
-    out.push(isToday
-      ? `<div class="empty"><h2>No jobs picked yet today</h2><p>Your list is built every morning${h(when === 'this morning' ? '' : ` ${when}`)}. You can build it now.</p>
-        <button class="btn primary" data-run="today" ${busy}>Build today's list</button></div>`
-      : '<div class="empty"><h2>Nothing on this day\'s list</h2></div>');
+  if (!waiting.length) {
+    out.push(finished.length
+      ? `<div class="empty"><h2>Nothing left on your list</h2><p>New postings join every morning. On a roll? Keep going with the next best fits.</p>
+        <div class="more-row">${moreHTML(busy, true)}</div><p class="small">Or pick any posting yourself in <button class="linkish" data-tab-go="postings">Postings</button>.</p></div>`
+      : `<div class="empty"><h2>Nothing on your list yet</h2><p>It fills every morning${h(when === 'this morning' ? '' : ` ${when}`)} and keeps what you haven't applied to. You can fill it now.</p>
+        <button class="btn primary" data-run="today" ${busy}>Find postings now</button></div>`);
   } else {
-    if (isToday && !s.preview && !pending && main.length) {
-      out.push(`<div class="empty"><h2>All done for today</h2><p>Your next list arrives tomorrow morning. On a roll? Keep going with the next best fits.</p>
-        <div class="more-row">${moreHTML(busy, true)}</div><p class="small">Or pick any posting yourself in <button class="linkish" data-tab-go="postings">Postings</button>.</p></div>`);
+    const fresh = waiting.filter((j) => j.new).length;
+    out.push(`<h2 class="sub list-h">Up next <small>the best ${next.length} of ${waiting.length}, ranked again every morning${fresh ? `; ${fresh} joined today` : ''}</small></h2>
+      <div class="docket">${next.map((j, i) => jobHTML(j, i + 1)).join('')}</div>`);
+    if (later.length) {
+      // closed until you open it, or until the job you have open is in it
+      const show = later.some((j) => j.id === openJob) || ('later' in openState ? openState.later : false);
+      out.push(`<details class="later" data-key="later" ${show ? 'open' : ''}><summary><h2 class="sub list-h">After those <small>${later.length} more in order. They move up as you apply, and stay until you do.</small></h2></summary>
+        <div class="docket">${later.map((j, i) => jobHTML(j, top + i + 1)).join('')}</div></details>`);
     }
-    const today5 = [...main, ...extras];
-    if (today5.length) out.push(`<div class="docket">${today5.map((j, i) => jobHTML(j, i + 1)).join('')}</div>`);
-    if (carried.length) {
-      out.push(`${s.preview ? '' : `<h2 class="sub carried-h">Still open from earlier days <small>${carried.length}, on top of today's new picks, each for up to ${s.carry_days === 1 ? '1 day' : `${Number(s.carry_days) || 3} days`}</small></h2>`}
-        <div class="docket">${carried.map((j, i) => jobHTML(j, i + 1)).join('')}</div>`);
-    }
+  }
+  if (finished.length) {
+    const kinds = ['applied', 'skipped', 'closed'].map((k) => [finished.filter((j) => j.status === k).length, k])
+      .filter(([n]) => n).map(([n, k]) => `${n} ${k === 'closed' ? 'closed by the employer' : k}`).join(', ');
+    out.push(`<h2 class="sub list-h">${finished.some((j) => j.status !== 'closed') ? 'Done today' : 'Off your list today'} <small>${kinds}</small></h2>
+      <div class="docket">${finished.map((j) => jobHTML(j)).join('')}</div>`);
   }
 
   const extra = [];
-  if (isToday && s.sources && s.sources.sources) {
+  if (s.sources && s.sources.sources) {
     const src = s.sources;
     extra.push(`<details data-key="sources" ${openAttr('sources', false)}><summary>Where today's postings came from (${src.sources.length} sources${src.all_ok ? '' : ', some failed'})</summary><ul>
       ${src.sources.map((x) => `<li><strong>${h(x.source)}</strong>: ${x.active} open postings from ${x.companies} companies, ${x.canada} in Canada</li>`).join('')}</ul></details>`);
   }
   if (s.excluded && s.excluded.length) {
-    extra.push(`<details data-key="excluded" ${openAttr('excluded', false)}><summary>Ruled out ${isToday ? 'today' : 'that day'} (${s.excluded.length})</summary><ul>
+    extra.push(`<details data-key="excluded" ${openAttr('excluded', false)}><summary>Ruled out today (${s.excluded.length})</summary><ul>
       ${s.excluded.map((e) => `<li><strong>${h(e.company)}</strong>, ${h(e.title)}: ${h(e.reason)}${e.quote ? `<q>${h(e.quote)}</q>` : ''}</li>`).join('')}</ul></details>`);
   }
   if (extra.length) out.push(`<div class="extra">${extra.join('')}</div>`);
   return out.join('');
 }
 
-// "Add 1 / 3 / 5 more": extras on top of the day's main list, the next best fits.
+// "Add 1 / 3 / 5 more": the next best fits onto your list now, whatever it already holds.
 function moreHTML(busy, primary) {
-  return `<span class="more ${primary ? 'big' : ''}" role="group" aria-label="Add more jobs to today">Add
+  return `<span class="more ${primary ? 'big' : ''}" role="group" aria-label="Add more jobs to your list">Add
     ${[1, 3, 5].map((n) => `<button class="btn ${primary && n === 3 ? 'primary' : ''}" data-run="more" data-n="${n}" ${busy}>${n}</button>`).join('')} more</span>`;
 }
 
@@ -227,10 +228,10 @@ function jobHTML(j, n) {
   const open = openJob === j.id;
   const places = j.locations.slice(0, 2).join(' / ') + (j.locations.length > 2 ? ` +${j.locations.length - 2}` : '');
   const meta = [places, ago(j.age_days), BOARD[j.ats] || j.ats,
-    j.carried && !done ? (j.first_assigned ? `on your list since ${shortDate(j.first_assigned)}` : 'from an earlier day') : '',
+    !j.new && !done && j.first_assigned ? `on your list since ${shortDate(j.first_assigned)}` : '',
     j.source === 'claude-search' ? 'found by Claude search' : '',
     !done && j.seconds ? `${duration(j.seconds)} so far` : ''].filter(Boolean);
-  const tag = j.how === 'added' ? '<span class="tag">Added by you</span>' : j.extra ? '<span class="tag">Extra</span>' : '';
+  const tag = j.how === 'added' ? '<span class="tag">Added by you</span>' : j.new && !done ? '<span class="tag">New today</span>' : '';
   const took = done && j.seconds ? ` in ${duration(j.seconds)}` : '';
   const side = done
     ? `<span class="done-chip ${h(j.status)}">${STATUS[j.status] || h(j.status)}${j.status === 'applied' ? took : ''}<button class="btn small quiet undo" data-status="pending" data-id="${h(j.id)}">Undo</button></span>`
@@ -239,13 +240,13 @@ function jobHTML(j, n) {
     <div class="row">
       <button class="toggle" data-toggle="${h(j.id)}" aria-expanded="${open}" aria-controls="detail-${h(j.id)}"
         aria-label="${open ? 'Hide' : 'Show'} details for ${h(j.company)}"></button>
-      <span class="idx">${done && j.status === 'applied' ? '✓' : n || j.position}</span>
+      <span class="idx">${done ? (j.status === 'applied' ? '✓' : '–') : n || j.position}</span>
       <span class="main"><span class="co">${h(j.company)}${tag}</span><span class="ti">${h(j.title)}</span>
         <span class="meta">${meta.map((m) => `<span>${h(m)}</span>`).join('')}</span></span>
       ${fitBadge(j.pick)}
       <span class="side">${side}</span>
     </div>
-    ${open ? `<div class="detail" id="detail-${h(j.id)}">${answersHTML(j)}${whyHTML(j)}${planHTML(j)}${promptHTML(j)}
+    ${open ? `<div class="detail" id="detail-${h(j.id)}">${j.light ? '<p class="small">Loading…</p>' : `${answersHTML(j)}${whyHTML(j)}${planHTML(j)}${promptHTML(j)}`}
       ${done ? '' : `<div class="foot-actions">
         <button class="btn" data-status="applied" data-id="${h(j.id)}">Mark applied</button>
         <button class="btn quiet" data-status="skipped" data-id="${h(j.id)}">Skip this one</button>
@@ -399,6 +400,8 @@ function whyHTML(j) {
     parts.push(`<div class="skills">${(fit.matched || []).map((x) => `<span class="skill">${h(x)}</span>`).join('')}${(fit.missing || []).map((x) => `<span class="skill miss" title="The posting lists it; your resume doesn't">${h(x)}</span>`).join('')}</div>`);
   }
   (fit.warnings || []).forEach((w) => parts.push(`<div class="warn">${h(w.reason)}${w.quote ? `: <q>${h(w.quote)}</q>` : ''}</div>`));
+  // A hard rule Claude found against a job that was already on your list (a new posting with one is never picked)
+  ((sc && sc.blockers) || []).forEach((b) => parts.push(`<div class="warn">Claude read a rule you don't meet: ${h(b.reason)}${b.quote ? `: <q>${h(b.quote)}</q>` : ''} It ranks last among the screened jobs; skip it if that's right.</div>`));
   // What Claude objected to that isn't a reason to rule a posting out (screen.py): yours to judge
   ((sc && sc.concerns) || []).forEach((c) => parts.push(`<div class="warn">Check this: ${h(c.reason)}${c.quote ? `: <q>${h(c.quote)}</q>` : ''}</div>`));
   // Postings JobApps couldn't read itself were looked up by Claude (research.py)
@@ -414,6 +417,15 @@ function whyHTML(j) {
       <ul class="reqs">${sc.requirements.map((r) => `<li><span class="mark ${h(r.status)}" aria-label="${h(r.status)}">${sym[r.status] || '·'}</span>
       <span>${h(r.requirement)}${r.kind === 'preferred' ? ' <span class="small">(nice to have)</span>' : ''}${r.evidence ? `<span class="evidence">Your resume: “${h(r.evidence)}”</span>` : ''}</span></li>`).join('')}</ul>
       <p class="small">The server found every quote in the posting or your resume (a slipped word or two is allowed, a changed number is not). Verified fit ${sc.fit ?? '–'} out of 100.${sc.dropped ? ` ${sc.dropped} unverifiable requirement${sc.dropped > 1 ? 's were' : ' was'} dropped.` : ''}${sc.downgraded ? ` ${sc.downgraded} claim${sc.downgraded > 1 ? 's' : ''} without a resume quote counted as missing.` : ''}</p></details>`);
+  }
+  // The points behind its place on the list, as of this morning's ranking (a finished job: as when it was picked)
+  const pts = [...(pick.stage1 || []), ...(fit.points || []),
+    ...(pick.screen_points ? [`+${pick.screen_points} verified fit ${sc && sc.fit != null ? `${sc.fit}/100` : ''}`.trim()] : [])];
+  if (pts.length && pick.score != null) {
+    const key = `${j.id}:rank`;
+    parts.push(`<details data-key="${h(key)}" ${openAttr(key, false)}><summary class="small">${j.status === 'pending' ? `Where it ranks: ${pick.score} points today` : `Picked with ${pick.score} points`}</summary>
+      <ul class="points">${pts.map((p) => `<li>${h(p)}</li>`).join('')}</ul>
+      ${j.status === 'pending' ? `<p class="small">${j.how === 'added' ? 'You added this one yourself, so it comes first whatever its points. ' : ''}The points for being new halve every week, so a posting sinks as it waits and newer ones rise past it.</p>` : ''}</details>`);
   }
   if (!parts.length) return '';
   return `<div class="part"><h3>Why this fits you</h3>${parts.join('')}</div>`;
@@ -476,7 +488,7 @@ async function startRun(mode, n) {
   const body = { today: {}, more: { more: n || 3 }, refresh: { refresh: true }, rebuild: { rebuild: true } }[mode];
   const res = await post('/api/run', body);
   if (!res.started) { toast('Already working on it'); return; }
-  toast({ more: `Finding ${n || 3} more…`, rebuild: 'Re-picking with your resume…', refresh: 'Refreshing…' }[mode] || 'Building today\'s list…');
+  toast({ more: `Finding ${n || 3} more…`, rebuild: 'Re-picking with your resume…', refresh: 'Refreshing…' }[mode] || 'Updating your list…');
   if (STATE) { STATE.run = res.run; render(); }
   renderRun(res.run);
   startPolling();
@@ -528,7 +540,7 @@ function healthHTML(x) {
   const ok = !x.last_run_error && x.sources_ok !== false && !c.failing && x.claude_cli;
   const rows = [
     ['Server', `running since ${when(x.server_started)}, and restarts itself if it stops`],
-    ['Daily list', `last built ${when(x.last_run)}${x.last_run_error ? `; failed: ${x.last_run_error}` : ''}; next ${when(x.next_run)}`],
+    ['Your list', `last updated ${when(x.last_run)}${x.last_run_error ? `; failed: ${x.last_run_error}` : ''}; next ${when(x.next_run)}`],
     ['Sources', `${x.sources} checked ${when(x.last_fetch)}${x.sources_ok === false ? '; some failed and are retried tomorrow (nothing is marked closed)' : ', all loaded'}`],
     ['Claude', !x.claude_cli ? 'the claude CLI is not on the PC' : c.failing ? `failing: ${c.last_error}` : c.last_ok ? `working, last call ${when(c.last_ok)}` : 'ready, no calls yet since the server started'],
     ['Backups', x.backups ? `${x.backups} daily ${x.backups === 1 ? 'copy' : 'copies'} (last 7 kept), newest ${x.latest_backup}` : 'the first one is made at the next daily run'],
@@ -591,9 +603,9 @@ function renderSetup(s) {
       To stop updates later: <code>bash ~/JobApps/uninstall.sh</code></p>
   </div>
   <div class="step"><h2><span class="n">6</span>Use your changes today</h2>
-    <p class="help">Today's list was picked before these changes. Re-picking swaps the jobs you haven't started for ones that fit better.</p>
-    <dl class="kv"><dt>Daily list</dt><dd>built at ${h(s.daily_at)} every day</dd><dt>Claude</dt><dd>${h(s.backend === 'claude-cli' ? 'your Claude login (claude CLI)' : s.backend)}, ${h(s.model)}</dd></dl>
-    <p style="margin:14px 0 0"><button class="btn primary" data-run="rebuild">Re-pick today's jobs</button></p>
+    <p class="help">Today's new postings were picked before these changes. Re-picking swaps the ones you haven't started for ones that fit better, and ranks your whole list again.</p>
+    <dl class="kv"><dt>Your list</dt><dd>updated at ${h(s.daily_at)} every day: new postings in, closed ones off, the rest ranked again</dd><dt>Claude</dt><dd>${h(s.backend === 'claude-cli' ? 'your Claude login (claude CLI)' : s.backend)}, ${h(s.model)}</dd></dl>
+    <p style="margin:14px 0 0"><button class="btn primary" data-run="rebuild">Re-pick today's new postings</button></p>
   </div>
   ${healthHTML(s.health)}`;
   wireSetup();
@@ -614,7 +626,7 @@ function wireSetup() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
       renderSetup(data.setup);
-      toast(`Resume saved with ${data.setup.skills.length} skills found${data.repicking ? '; re-picking today\'s jobs' : ''}`);
+      toast(`Resume saved with ${data.setup.skills.length} skills found${data.repicking ? '; re-picking today\'s new postings' : ''}`);
       if (data.repicking) startPolling();
     } catch (e) { toast(`Upload failed: ${e.message}`); }
   };
@@ -717,7 +729,7 @@ function memoryHTML() {
       <div class="qtext"><b>${h(q.label)}</b><span class="small">${h([q.company, q.seen > 1 ? `seen ${q.seen} times` : '', q.required ? 'required' : ''].filter(Boolean).join(', '))}${where(q) ? `. ${h(where(q))}` : ''}</span></div>
       <div class="qans">${answerInput(q, `ua-${i}`)}
         <button class="btn small primary" data-answer="${i}">Remember</button><button class="btn small quiet" data-dismiss="${i}">Not needed</button></div>
-    </div>`).join('')}</div>` : '<p class="note">Nothing waiting. New ones show up here (and on Today) when a form asks something JobApps can\'t answer.</p>'}
+    </div>`).join('')}</div>` : '<p class="note">Nothing waiting. New ones show up here (and above your list) when a form asks something JobApps can\'t answer.</p>'}
     <details class="remembered" ${openAttr('remembered', false) ? 'open' : ''} data-key="remembered"><summary>Everything it remembers (${learned.length})</summary>
       ${learned.length ? `<div class="qlist">${learned.map((e, i) => `<div class="qrow">
         <div class="qtext"><b>${h(e.label)}</b><span class="small">from ${h(e.learned_from === 'you' ? 'your answer here' : e.learned_from || 'a form')}${e.date ? `, ${h(shortDate(e.date))}` : ''}</span></div>
@@ -761,14 +773,15 @@ async function memoryAction(t) {
 
 // ---------------------------------------------------------------- history
 
+// What each day came to: how many you applied to or skipped, and how many postings joined your list.
 function daysHTML(days) {
   if (!days.length) return '';
-  return `<h2 class="sub">Daily lists</h2><div class="daylist">${days.map((d) => {
-    const left = d.total - d.done;
-    const bar = [...Array(d.applied).fill('applied'), ...Array(d.done - d.applied).fill('other'), ...Array(left).fill('')];
-    return `<button data-day="${h(d.date)}"><span class="when">${h(dateLabel(d.date))}</span>
+  const n = (count, one, many) => (count ? `${count} ${count === 1 ? one : many}` : '');
+  return `<h2 class="sub">Day by day</h2><div class="daylist">${days.map((d) => {
+    const bar = [...Array(d.applied).fill('applied'), ...Array(d.skipped).fill('other')];
+    return `<div class="dayrow"><span class="when">${h(dateLabel(d.date))}</span>
       <span class="mini" aria-hidden="true">${bar.map((c) => `<span class="${c}"></span>`).join('')}</span>
-      <span class="tot">${left ? `${left} not finished` : 'all done'}</span></button>`;
+      <span class="tot">${h([n(d.applied, 'applied', 'applied'), n(d.skipped, 'skipped', 'skipped'), n(d.joined, 'joined your list', 'joined your list')].filter(Boolean).join(', '))}</span></div>`;
   }).join('')}</div>`;
 }
 
@@ -806,7 +819,7 @@ async function loadHistory() {
         <span class="htime">${r.status === 'applied' && mins[r.job_id] ? `${mins[r.job_id]} min` : ''}</span>
         <button class="btn small" data-record="${h(r.job_id)}" aria-expanded="false">Record</button></div>
       <div class="hrecord" id="rec-${h(r.job_id)}" hidden></div></div>`).join('')}</div>`
-    : days.length ? '' : '<div class="empty"><h2>Nothing yet</h2><p>Your daily lists and the jobs you apply to or skip show up here.</p></div>'}`;
+    : days.length ? '' : '<div class="empty"><h2>Nothing yet</h2><p>The jobs you apply to or skip show up here, day by day.</p></div>'}`;
 }
 
 // One application's record: its links, your answers, the saved copy of the posting, and what happened when.
@@ -908,8 +921,91 @@ function postingHTML(r) {
       <span class="meta">${meta.map((m) => `<span>${h(m)}</span>`).join('')}</span></div>
     <div class="pstat"><span class="pchip ${h(r.status)}">${h(r.status_label)}</span>${sub ? `<small>${h(sub)}</small>` : ''}
       ${r.reason ? `<small class="why">${h(r.reason)}</small>` : ''}</div>
-    <div class="pact">${r.can_add ? `<button class="btn small" data-add="${h(r.id)}">Add to today</button>` : ''}</div>
+    <div class="pact">${r.can_add ? `<button class="btn small" data-add="${h(r.id)}" title="It goes to the top of your list">Add to my list</button>` : ''}</div>
   </div>`;
+}
+
+// ---------------------------------------------------------------- hackathons
+
+// The big in-person hackathons in the places config.yaml names, as the sites list them (jobapps/hackathons.py).
+// Each one is yours to mark: applied, or not for you. The smaller ones, and those no site gives a size for, are
+// kept under "left out". The list is read each morning, or now with Refresh.
+const HK = { show: 'open', data: null };
+const HK_SHOW = { open: 'To look at', applied: 'Applied', passed: 'Not for me', small: 'Left out' };
+const hkGroup = (r) => r.status || (r.big === false ? 'small' : 'open');
+const hkList = (a) => (a.length > 1 ? `${a.slice(0, -1).join(', ')} and ${a[a.length - 1]}` : a.join(''));
+
+function hkSoon(r) {
+  if (r.days == null) return '';
+  if (r.days < 0) return 'on now';
+  if (r.days === 0) return 'today';
+  if (r.days === 1) return 'tomorrow';
+  return r.days < 14 ? `in ${r.days} days` : r.days < 60 ? `in ${Math.round(r.days / 7)} weeks` : `in ${Math.round(r.days / 30)} months`;
+}
+
+function hackathonHTML(r) {
+  const d = new Date(`${r.starts}T12:00:00`);
+  const where = [r.place, r.place && r.place.toLowerCase().includes(r.city.toLowerCase()) && r.city ? '' : r.city].filter(Boolean).join(', ');
+  const meta = [where || r.area, r.area, r.organizer ? `by ${r.organizer}` : '', `on ${r.sources.join(' and ')}`].filter(Boolean);
+  const act = r.status
+    ? `<span class="pchip ${r.status === 'applied' ? 'applied' : ''}">${r.status === 'applied' ? 'Applied' : 'Not for me'}</span>
+       <button class="btn small quiet" data-hk-status="" data-id="${h(r.id)}">Undo</button>`
+    : `<button class="btn small" data-hk-status="applied" data-id="${h(r.id)}">I applied</button>
+       <button class="btn small quiet" data-hk-status="passed" data-id="${h(r.id)}">Not for me</button>`;
+  return `<div class="hrow">
+    <div class="hdate" aria-hidden="true"><b>${d.toLocaleDateString(undefined, { month: 'short' })}</b><span>${d.getDate()}</span></div>
+    <div class="pmain"><a class="co" href="${h(r.url)}" target="_blank" rel="noopener">${h(r.name)}</a>
+      <span class="meta">${meta.map((m) => `<span>${h(m)}</span>`).join('')}</span>
+      ${r.facts.length ? `<span class="hfacts">${h(r.facts.join(' · '))}</span>` : ''}</div>
+    <div class="pstat"><b class="hwhen">${h(r.when)}</b><small>${h(r.expected ? 'not listed yet' : hkSoon(r))}${r.listed ? '' : ', no longer listed'}</small></div>
+    <div class="hact">${act}</div>
+  </div>`;
+}
+
+function hackathonsHTML(v) {
+  const head = `<div class="page-head hk-head"><div><h1>Hackathons</h1>
+    <p>${v.min_size ? 'The big in-person hackathons' : 'In-person hackathons'} coming up in ${h(hkList(v.places) || 'your places')}, from ${['Cerebral Valley', 'MLH', 'Luma', 'Devpost'].join(', ')}.
+      ${v.min_size ? 'Big means hundreds of people at its last edition or signed up for this one, by the site\'s own count.' : ''}
+      Read each morning${v.fetched ? `; last read ${h(when(v.fetched))}` : ''}.</p></div>
+    <button class="btn small" id="hk-refresh">Refresh</button></div>`;
+  if (!v.enabled) {
+    return `${head}<div class="empty"><h2>No places set</h2><p>Name the places and sources under <code>hackathons</code> in config.yaml.</p></div>`;
+  }
+  const n = { open: 0, applied: 0, passed: 0, small: 0 };
+  for (const r of v.rows) n[hkGroup(r)] += 1;
+  const chips = Object.entries(HK_SHOW).filter(([k]) => k !== 'small' || n.small).map(([k, label]) =>
+    `<button class="pcount ${HK.show === k ? 'on' : ''}" data-hk-show="${k}"><b>${n[k]}</b> ${label.toLowerCase()}</button>`).join('');
+  const bad = v.sources.filter((s) => !s.ok);
+  const note = bad.length ? `<p class="small hk-note">Couldn't read ${bad.map((s) => h(s.source)).join(', ')} last time; what they listed before is still here.</p>` : '';
+  const rows = v.rows.filter((r) => hkGroup(r) === HK.show);
+  const small = HK.show === 'small' ? '<p class="small hk-note">Smaller ones, and those no site gives a number for. Still yours to mark.</p>' : '';
+  const body = rows.length ? `${small}<div class="plist">${rows.map(hackathonHTML).join('')}</div>`
+    : `<div class="empty"><h2>${HK.show === 'open' ? 'Nothing new to look at' : HK.show === 'small' ? 'Nothing left out' : `None marked ${HK_SHOW[HK.show].toLowerCase()}`}</h2>
+       <p>${v.fetched ? 'New ones are looked for each morning.' : 'Press Refresh to look now.'}</p></div>`;
+  return `${head}<div class="psummary">${chips}</div>${note}${body}`;
+}
+
+async function loadHackathons() {
+  const box = $('#tab-hackathons');
+  try { HK.data = await api('/api/hackathons'); } catch (e) {
+    box.innerHTML = `<div class="empty"><h2>Couldn't load hackathons</h2><p>${h(e.message)}</p></div>`;
+    return;
+  }
+  box.innerHTML = hackathonsHTML(HK.data);
+}
+
+async function refreshHackathons(btn) {
+  const r = await post('/api/hackathons/refresh');
+  if (!r.started) { toast('JobApps is busy with your list. Try again in a minute.'); return; }
+  btn.disabled = true;
+  btn.textContent = 'Looking…';
+  for (let i = 0; i < 90; i += 1) {  // three minutes at most
+    await new Promise((ok) => setTimeout(ok, 2000));
+    const s = await api('/api/run').catch(() => null);
+    if (s && !s.running) break;
+  }
+  await loadHackathons();
+  toast('Hackathons read again');
 }
 
 // ---------------------------------------------------------------- events
@@ -1002,13 +1098,6 @@ document.addEventListener('toggle', (e) => {
   if (d.matches && d.matches('details[data-key]')) openState[d.dataset.key] = d.open;
 }, true);
 
-function goDay(day) {
-  viewDay = day && day !== (STATE && STATE.today) ? day : null;
-  if ($('#tab-today').hidden) setTab('today');
-  loadState();
-  window.scrollTo({ top: 0 });
-}
-
 function nextPending(after) {
   const jobs = STATE.jobs;
   const i = jobs.findIndex((j) => j.id === after);
@@ -1018,12 +1107,19 @@ function nextPending(after) {
 document.addEventListener('click', async (e) => {
   const t = e.target.closest('button, a');
   if (!t) return;
-  if (t.dataset.tab) {
-    if (t.dataset.tab === 'today' && viewDay) goDay(null);
-    return setTab(t.dataset.tab);
-  }
+  if (t.dataset.tab) return setTab(t.dataset.tab);
   if (t.dataset.tabGo) return setTab(t.dataset.tabGo);
-  if (t.dataset.day) return goDay(t.dataset.day);
+  if (t.dataset.hkShow) { HK.show = t.dataset.hkShow; $('#tab-hackathons').innerHTML = hackathonsHTML(HK.data); return; }
+  if (t.id === 'hk-refresh') return refreshHackathons(t);
+  if (t.dataset.hkStatus !== undefined && t.dataset.id) {
+    const status = t.dataset.hkStatus;
+    try { await post(`/api/hackathon/${encodeURIComponent(t.dataset.id)}/status`, { status }); } catch (err) { toast(`Not saved: ${err.message}`); return; }
+    const row = HK.data.rows.find((r) => r.id === t.dataset.id);
+    if (row) row.status = status;
+    $('#tab-hackathons').innerHTML = hackathonsHTML(HK.data);
+    toast({ applied: 'Marked applied', passed: 'Put away', '': 'Back to look at' }[status]);
+    return;
+  }
   if (t.dataset.run) { e.preventDefault(); return startRun(t.dataset.run, Number(t.dataset.n) || 0); }
   if (t.dataset.opened) {  // the clock starts when you open the application (the extension keeps it running)
     try { navigator.sendBeacon(`/api/job/${encodeURIComponent(t.dataset.opened)}/opened`); } catch (err) { /* timing only */ }
@@ -1031,6 +1127,7 @@ document.addEventListener('click', async (e) => {
   if (t.dataset.toggle) {
     openJob = openJob === t.dataset.toggle ? null : t.dataset.toggle;
     render();
+    if (openJob) loadJob(openJob);
     const el = document.getElementById(`job-${openJob}`);
     if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     return;
@@ -1050,11 +1147,12 @@ document.addEventListener('click', async (e) => {
     const job = STATE.jobs.find((j) => j.id === id);
     await post(`/api/job/${encodeURIComponent(id)}/status`, { status: t.dataset.status });
     if (job) job.status = t.dataset.status;
-    STATE.done = STATE.jobs.filter((j) => j.status !== 'pending').length;
     if (t.dataset.status !== 'pending' && openJob === id) openJob = (nextPending(id) || {}).id || null;
     if (t.dataset.status === 'pending') openJob = id;
     render();
     toast({ applied: 'Marked applied', skipped: 'Skipped', pending: 'Back on your list' }[t.dataset.status]);
+    if (t.dataset.status === 'pending') loadState();  // back to the place it holds in the ranking
+    else if (openJob) loadJob(openJob);
     return;
   }
   if (t.dataset.redraftOne) return redraftOne(t);
@@ -1067,7 +1165,7 @@ document.addEventListener('click', async (e) => {
     if (!res.started) { toast('Busy right now; try again in a moment'); return; }
     t.disabled = true;
     t.textContent = 'Adding…';
-    toast('Adding it to today: checking it\'s open and drafting answers');
+    toast('Adding it to the top of your list: checking it\'s open and drafting answers');
     startPolling();
     return;
   }

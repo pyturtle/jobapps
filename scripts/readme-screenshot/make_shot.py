@@ -1,4 +1,4 @@
-"""Screenshot the dashboard's Today page with made-up data.
+"""Screenshot the dashboard's list page with made-up data.
 
 Nothing here talks to the real server: every request is answered from the dashboard's static files on disk
 or from demo_state.py, so no real posting, company or answer can appear in the picture.

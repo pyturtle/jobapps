@@ -693,7 +693,7 @@
     if (id === 'applied') finish('applied');
     if (id === 'rescan') { fillAgain(); run(); }
     if (id === 'dismiss') { dismissed = true; J().closePanel(); unwatchPage(); }
-    // Closed on a page you found yourself: stop watching it. Today's jobs keep the timer, the next page of the
+    // Closed on a page you found yourself: stop watching it. Jobs on your list keep the timer, the next page of the
     // application and "applied" going (the toolbar button brings the panel back).
     if (id === 'close' && !force && !(job && job.in_batch)) unwatchPage();
   }
@@ -808,7 +808,7 @@
       keepTabJob(job);
       seconds = Math.max(seconds, job.seconds || 0);
       if (first) tick();  // start the clock now rather than in 30 s
-      if (!force && !job.in_batch) { offer(plan, fields); return; }  // only today's jobs fill by themselves
+      if (!force && !job.in_batch) { offer(plan, fields); return; }  // only jobs on your list fill by themselves
       if (await addSections(plan.sections)) {  // new Work Experience / Education / Websites blocks: scan them first
         setTimeout(() => { busy = false; run(); }, 700);
         return;
@@ -883,7 +883,7 @@
     }
   }
 
-  // A job posting with no form yet (e.g. Workday before you press Apply): say it's on today's list.
+  // A job posting with no form yet (e.g. Workday before you press Apply): say it's on your list.
   let announcedFor = '';
   let pageUrl = '';
   async function announce() {
@@ -893,11 +893,11 @@
     keepTabJob(job);
     if (job.in_batch && !handled.size && !dismissed) {
       J().panel({ title: job.company, subtitle: job.title, compact: true, inFrame,
-        note: 'On today’s list. Press Apply: JobApps fills each page of the application as it appears.' });
+        note: 'On your list. Press Apply: JobApps fills each page of the application as it appears.' });
     }
   }
 
-  // An application form for a job that isn't on today's list: offer to fill it rather than doing it unasked.
+  // An application form for a job that isn't on your list: offer to fill it rather than doing it unasked.
   let offeredFields = -1;
   let dismissed = false;
   function offer(plan, fields) {
@@ -911,7 +911,7 @@
       title: plan.job.known ? plan.job.company : 'Job application',
       subtitle: plan.job.known ? plan.job.title : document.title.slice(0, 90),
       compact: true, inFrame,
-      note: `${plan.job.known ? 'Not on today’s list. ' : ''}JobApps can fill ${can} fields on this page.`,
+      note: `${plan.job.known ? 'Not on your list. ' : ''}JobApps can fill ${can} fields on this page.`,
       buttons: [{ id: 'rescan', label: 'Fill this page', primary: true }, { id: 'dismiss', label: 'Not now' }],
     });
   }
@@ -930,7 +930,7 @@
     return saysSubmitted((document.body && document.body.innerText.slice(0, 20000)) || '');
   }
 
-  // A "submitted" page counts for one of today's jobs, and, when only this tab ties it to the job (Workday's
+  // A "submitted" page counts for a job on your list, and, when only this tab ties it to the job (Workday's
   // candidate home after you submit), only right after you were on its application: candidate home also lists
   // applications you sent days ago.
   const SETTLE_MS = 15 * 60 * 1000;

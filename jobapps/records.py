@@ -72,7 +72,7 @@ def _all(conn) -> list[dict]:
 
 
 def postings(conn, q: str = "", status: str = "all", region: str = "all", active: str = "all",
-             sort: str = "newest", page: int = 1, size: int = 50, today_ids: set[str] = frozenset()) -> dict:
+             sort: str = "newest", page: int = 1, size: int = 50) -> dict:
     rows = _all(conn)
     summary = {"total": len(rows), "active": sum(r["active"] for r in rows), "canada": sum(r["canada"] for r in rows),
                **{s: sum(r["status"] == s for r in rows) for s in STATUSES}}
@@ -95,7 +95,7 @@ def postings(conn, q: str = "", status: str = "all", region: str = "all", active
     total = len(rows)
     start = max(0, (page - 1) * size)
     for r in rows[start:start + size]:
-        r["can_add"] = r["active"] and r["status"] in ("not_picked", "released", "ruled_out") and r["id"] not in today_ids
+        r["can_add"] = r["active"] and r["status"] in ("not_picked", "released", "ruled_out")
     return {"summary": summary, "total": total, "page": page, "size": size, "rows": rows[start:start + size]}
 
 

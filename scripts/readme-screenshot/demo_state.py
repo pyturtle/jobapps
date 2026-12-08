@@ -24,11 +24,12 @@ def pick(fit, verdict, matched, missing=(), summary="", reqs=(), score=100):
             "source": {"kind": "posting", "url": ""}, "verdict": verdict, "reach": False, "screen_points": 30}
 
 
-def job(n, company, title, place, ats, age, fit, verdict, status="pending", **kw):
-    base = {"id": f"demo{n:02d}", "position": n, "status": status, "company": company, "title": title, "locations": [place],
-            "ats": ats, "source": "demo", "url": "#", "posting_url": "#", "age_days": age, "first_assigned": TODAY,
-            "carried": False, "pick": pick(fit, verdict, ["Python", "Git"]), "readable": ats in ("greenhouse", "lever", "ashby"),
-            "questions": [], "plan": [], "prompt": None, "seconds": 0, "how": "picked", "extra": False}
+def job(n, company, title, place, ats, age, fit, verdict, status="pending", since=TODAY, **kw):
+    """n: its place on the list (0 for one that is finished); since: the day it joined the list."""
+    base = {"id": f"demo{len(company)}{n:02d}", "position": n, "status": status, "company": company, "title": title,
+            "locations": [place], "ats": ats, "source": "demo", "url": "#", "posting_url": "#", "age_days": age,
+            "first_assigned": since, "new": since == TODAY, "how": "picked", "pick": pick(fit, verdict, ["Python", "Git"]),
+            "readable": ats in ("greenhouse", "lever", "ashby"), "questions": [], "plan": [], "prompt": None, "seconds": 0}
     return {**base, **kw}
 
 
@@ -38,7 +39,7 @@ Q1 = ("Last winter two friends and I built a tracker for the campus shuttle, bec
       "switched to updating the estimate from the last three stops. About 400 students were using it by the end of term. "
       "[what you would change if you built it again]")
 OPEN = job(
-    2, "Northbeam Robotics", "Software Engineering Intern, Perception (Summer 2027)", "Toronto, ON", "greenhouse", 2, 88, "strong",
+    1, "Northbeam Robotics", "Software Engineering Intern, Perception (Summer 2027)", "Toronto, ON", "greenhouse", 2, 88, "strong",
     pick=pick(88, "strong", ["Python", "PyTorch", "OpenCV", "Docker", "Git"], ["ROS 2"],
               "Your resume covers the Python, PyTorch and camera work this posting asks for. "
               "It also lists ROS 2, which your resume doesn't mention.",
@@ -60,26 +61,29 @@ OPEN = job(
           {"label": "Tell us about a project you're proud of.", "required": True, "kind": "draft", "value": "", "note": "draft"},
           {"label": "How did you hear about this role?", "required": True, "kind": "manual", "value": "", "note": "no rule - answer it once and it will be learned"}])
 
+# The running list, best first: what joined this morning beside what has waited a few days, then today's finished one.
 JOBS = [
-    job(1, "Brightline Transit", "Software Engineering Intern (Summer 2027)", "Toronto, ON", "greenhouse", 1, 91, "strong",
-        status="applied", seconds=540),
     OPEN,
-    job(3, "Larkspur Health", "Software Developer Co-op (Summer 2027)", "Toronto, ON", "workday", 4, 81, "good"),
-    job(4, "Tidewater Payments", "Backend Engineering Intern", "Waterloo, ON", "lever", 3, 79, "good"),
-    job(5, "Quillon Labs", "Machine Learning Intern", "Remote in Canada", "ashby", 6, 74, "good"),
-    job(6, "Fernhill Systems", "Full-Stack Developer Intern", "Mississauga, ON", "greenhouse", 9, 72, "good"),
-    job(7, "Orchard Street AI", "Applied AI Intern (Summer 2027)", "Montreal, QC", "ashby", 5, 63, "stretch"),
-    job(8, "Kestrel Analytics", "Data Engineering Intern", "Vancouver, BC", "workday", 12, 70, "good"),
-    job(9, "Pinecrest Software", "Software Developer Intern", "Ottawa, ON", "smartrecruiters", 8, 68, "good"),
-    job(10, "Hollowbrook Games", "Gameplay Programming Intern", "Toronto, ON", "lever", 2, 58, "stretch"),
+    job(2, "Larkspur Health", "Software Developer Co-op (Summer 2027)", "Toronto, ON", "workday", 1, 81, "good"),
+    job(3, "Tidewater Payments", "Backend Engineering Intern", "Waterloo, ON", "lever", 3, 79, "good", since="2026-11-07"),
+    job(4, "Hollowbrook Games", "Gameplay Programming Intern", "Toronto, ON", "lever", 2, 58, "stretch"),
+    job(5, "Quillon Labs", "Machine Learning Intern", "Remote in Canada", "ashby", 6, 74, "good", since="2026-11-05"),
+    job(6, "Orchard Street AI", "Applied AI Intern (Summer 2027)", "Montreal, QC", "ashby", 5, 63, "stretch", since="2026-11-06"),
+    job(7, "Pinecrest Software", "Software Developer Intern", "Ottawa, ON", "smartrecruiters", 8, 68, "good", since="2026-11-04"),
+    job(8, "Fernhill Systems", "Full-Stack Developer Intern", "Mississauga, ON", "greenhouse", 9, 72, "good", since="2026-11-03"),
+    job(9, "Kestrel Analytics", "Data Engineering Intern", "Vancouver, BC", "workday", 12, 70, "good", since="2026-11-02"),
+    job(10, "Saltmarsh Robotics", "Robotics Software Intern", "Waterloo, ON", "greenhouse", 15, 77, "good", since="2026-10-30"),
+    job(11, "Juniper Ledger", "Software Engineering Intern", "Toronto, ON", "workday", 19, 66, "good", since="2026-10-29"),
+    job(12, "Cobalt Harbour", "Platform Engineering Intern", "Calgary, AB", "lever", 24, 71, "good", since="2026-10-28"),
+    job(13, "Thistle & Wren", "Web Developer Co-op", "Halifax, NS", "other", 41, 64, "good", since="2026-10-27"),
+    job(0, "Brightline Transit", "Software Engineering Intern (Summer 2027)", "Toronto, ON", "greenhouse", 1, 91, "strong",
+        status="applied", seconds=540, since="2026-11-08"),
 ]
 
 STATE = {
-    "date": TODAY, "today": TODAY, "preview": False,
-    "days": [{"date": d, "total": 10, "done": 6, "applied": 5} for d in ("2026-11-06", "2026-11-07", "2026-11-08")]
-            + [{"date": TODAY, "total": 10, "done": 1, "applied": 1}],
-    "daily_count": 10, "next_run": "2026-11-10T07:30", "jobs": JOBS, "done": 1, "unanswered": 0, "excluded": [],
-    "totals": {"applied": 16, "closed": 1, "pending": 9, "skipped": 4}, "backlog": 0, "last_fetch": f"{TODAY}T07:31:02",
+    "date": TODAY, "today": TODAY, "updated": True, "daily_count": 10, "queue_size": 30, "next_run": "2026-11-10T07:30",
+    "jobs": JOBS, "waiting": 13, "done": 1, "unanswered": 0, "excluded": [],
+    "totals": {"applied": 17, "closed": 1, "pending": 13, "skipped": 4}, "last_fetch": f"{TODAY}T07:31:02",
     "run": {"running": False, "task": "daily run", "lines": [], "last_finished": f"{TODAY}T07:38:40", "last_error": None},
     "sources": None, "setup": {"missing": [], "has_material": True, "backend": "claude-cli"}, "claude_failing": None,
 }

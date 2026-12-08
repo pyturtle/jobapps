@@ -1,14 +1,15 @@
 # JobApps
 
-A self-hosted tool that picks ten internship postings a day, drafts the written answers and fills in the forms.
+A self-hosted tool that keeps a ranked list of internship postings worth applying to, drafts the written answers and fills in the forms.
 
-JobApps runs on your own PC and builds a new list every morning. You work through the list from a
-dashboard in your browser, and a Chrome extension fills each application form when you open it. You
+JobApps runs on your own PC and updates one running list every morning: new postings join, closed
+ones leave, and the rest are ranked again. What you don't apply to stays on it, so a busy day costs
+you nothing. You work through the list from a dashboard in your browser, and a Chrome extension fills each application form when you open it. You
 check every page and press Submit yourself. JobApps never submits anything.
 
-![The Today page of the dashboard, with one job applied and one open](docs/images/today.png)
+![The list page of the dashboard, with one job open and one applied](docs/images/today.png)
 
-The Today page, shown with made-up data.
+Your list, shown with made-up data.
 
 This is a personal project built for one person's internship search. The settings in `config.yaml`
 are for software and AI internships in Canada (Toronto first, Summer 2027), and the server has only
@@ -24,7 +25,9 @@ been run on Windows.
 - Scores the rest on how well your resume covers the skills they ask for. Claude then screens the
   best 25, and a requirement only counts as met if the server finds the line Claude quoted in your
   resume.
-- Picks 10 new jobs a day, one per company, and skips any job it has already shown you.
+- Adds up to 10 new jobs a day to your list, one per company, and skips any job it has already shown
+  you. The list is ranked again every morning, with newer postings ahead of older ones, and once 30
+  are waiting a new one only joins if it outranks them.
 - Reads the application questions ahead of time on Greenhouse, Lever and Ashby, and drafts answers
   from your resume and notes. A fact that isn't in either is flagged. Anything only you can say,
   such as why you want the job, is left as a `[placeholder]` for you to write.
@@ -61,7 +64,7 @@ use `.\ja serve`.
 
 Then open the dashboard and go to Setup:
 
-1. Upload your resume as a PDF. Today's list is picked again to match it.
+1. Upload your resume as a PDF. Today's new postings are picked again to match it.
 2. Fill in the highlighted details: graduation date, citizenship, work authorization and
    sponsorship. JobApps never guesses these.
 3. Check the skills it found in your resume, enter your work history, and add notes the drafts
@@ -71,7 +74,7 @@ Then open the dashboard and go to Setup:
 
 ## Usage
 
-Open the dashboard each day. The Today page lists the day's jobs. Opening one shows why it fits,
+Open the dashboard when you have time. Your list shows the jobs to apply to, best first. Opening one shows why it fits,
 the drafted answers, and what the extension will fill in. Edit the answers, press Open application,
 check what the extension filled, and submit on the employer's site. The job is marked applied when
 the confirmation page appears.
@@ -82,7 +85,7 @@ applications and how long each took) and Setup.
 There is also a command line:
 
 ```powershell
-.\ja status      # today's list and totals
+.\ja status      # the top of your list and totals
 .\ja explain 3   # every point and quote behind the third pick
 .\ja doctor      # check your setup
 ```

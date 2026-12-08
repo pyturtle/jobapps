@@ -2,16 +2,21 @@
 
 ## The dashboard
 
-The dashboard has four pages.
+The dashboard has five pages.
 
-**Today** lists the day's new picks, followed by jobs still open from earlier days. Opening a job
-shows:
+**Your list** is one running list of the jobs to apply to, best first. The top `daily_count` (10) are
+under Up next, the rest under After those, and what you finished today is at the bottom, where it
+can be undone. Nothing leaves the list because a day went by: a job stays until you apply or skip,
+or until its posting closes or its deadline passes. Every morning new postings join and the whole
+list is ranked again, so a posting sinks as it gets older and moves up in the week before its
+deadline. Opening a job shows:
 
 - the drafted answers, which you edit in place and which save as you type
 - any problems the checks found with an answer, such as a fact that isn't in your resume or a
   `[placeholder]` to fill in
 - why the job fits: skills you have and lack, and each requirement with the resume line that
   supports it
+- where it ranks: the points behind its place on the list today
 - what the extension will fill in, and which fields it will leave for you
 - the prompt used for the drafts
 
@@ -19,14 +24,27 @@ Under each answer, "Ask Claude to change this answer" redrafts it with your inst
 "use my internship here, not the hackathon project". Tick "Remember this for future answers" to turn
 the instruction into a standing writing preference.
 
-"Add 1, 3 or 5 more" picks extra jobs for the day. The button with the previous day's date opens
-earlier lists.
+"Add 1, 3 or 5 more" puts the next best postings on the list now, whatever it already holds.
 
 **Postings** is every posting JobApps has collected and what happened to it: never picked, on your
 list, applied, skipped, ruled out (with the reason), closed, or swapped out by a re-pick. You can
-search, filter, download a CSV, and add any posting to today's list.
+search, filter, download a CSV, and add any posting to your list. One you add yourself goes to the top.
 
-**History** shows time per application (average, median, total, and by site), each day's list, and
+**Hackathons** is a short list: the big in-person hackathons coming up in the places named under
+`hackathons` in config.yaml (shipped: the San Francisco Bay Area, the rest of California, and Ontario),
+soonest first, from Cerebral Valley, Major League Hacking, Luma and Devpost. Big means a count a site
+publishes is at or over `min_size`: how many took part in the event's last edition on Devpost, how many
+signed up for this one there, or how many Luma says are going. Each row links to the event's own page
+and says when and where it is, who runs it, which sites list it, that count, and what the sites say about
+getting in ("the host approves who comes", "invite only"). A big yearly event that no site lists yet is
+shown as expected, "around" last year's dates a year on, with a link to last year's page, because the
+big ones take applications months ahead; the row becomes the real listing when one appears. Mark each
+one "I applied" or "Not for me"; the counts at the top switch between what is left to look at, what you
+applied to, what you passed on, and what was left out (the smaller ones, and those no site gives a number
+for). The sites are read each morning with the listings, or now with Refresh. The extension's popup has
+the same short list under its own Hackathons tab.
+
+**History** shows time per application (average, median, total, and by site), what each day came to, and
 every finished application with its links, a saved copy of the posting, your answers and a timeline.
 
 **Setup** holds your resume, details, work history and skills, questions waiting for an answer,
@@ -102,18 +120,19 @@ Run these from the project folder with `.\ja` on Windows, or `python -m jobapps`
 | Command | What it does |
 |---|---|
 | `ja serve [--port N]` | run the dashboard and the daily scheduler |
-| `ja today [--more N] [--refresh] [--no-fetch] [--no-draft] [--open]` | build or show today's list, draft answers, write the HTML report |
-| `ja status` | today's list, backlog and totals |
+| `ja today [--more N] [--refresh] [--no-fetch] [--no-draft] [--open]` | update your list for today (new postings in, closed ones off, ranked again), draft answers, write the HTML report |
+| `ja status` | the top of your list and totals |
 | `ja explain N` | every point and quote behind pick N, and how each field of its form will be filled |
-| `ja apply [N ...]` | fill today's jobs in a browser on this PC, one at a time |
+| `ja apply [N ...]` | fill the jobs at the top of your list in a browser on this PC, one at a time |
 | `ja done N` / `ja skip N` | mark job N applied, or drop it from the list |
 | `ja redraft N` | throw away job N's drafted answers and draft them again |
 | `ja skills` | the skills the fit check found in your resume |
 | `ja recheck [--dry-run]` | put back postings ruled out on an earlier day that today's rules would let through |
 | `ja fetch` | refresh the listings now |
-| `ja report` | rebuild and open today's HTML report |
+| `ja report` | rebuild and open the HTML report of your list |
 | `ja history [--limit N]` | recent applications |
 | `ja notes [--refresh] [--copy FILE]` | the files and pages read with your notes, where each stands, and fetch the pages now |
+| `ja hackathons [--refresh] [--all]` | the hackathons coming up in your places; `--refresh` reads the sites now, `--all` adds the ones left out as small and the ones you passed on |
 | `ja doctor` | check your profile, resume, Claude access and scheduled task |
 
 `--date YYYY-MM-DD` before the command runs it as if it were that day.

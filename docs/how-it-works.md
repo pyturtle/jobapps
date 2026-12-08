@@ -1,14 +1,14 @@
 # How it works
 
-JobApps has three parts. A server on your PC collects postings, picks the day's jobs and drafts
-answers. A dashboard, served by the same process, is where you read and edit them. A Chrome
+JobApps has three parts. A server on your PC collects postings, keeps your list of jobs to apply to
+and drafts answers. A dashboard, served by the same process, is where you read and edit them. A Chrome
 extension fills the forms on the job sites. The server decides every value; the extension only
 types and clicks.
 
 ```mermaid
 flowchart LR
   subgraph PC["Your PC"]
-    feeds["Internship lists and<br/>employer job boards"] --> pick["Pick the day's jobs"]
+    feeds["Internship lists and<br/>employer job boards"] --> pick["Update your list"]
     pick --> draft["Read forms,<br/>draft answers"]
     draft --> db[("SQLite")]
     server["Server<br/>127.0.0.1:8765"] --> db
@@ -23,19 +23,43 @@ flowchart LR
 
 ## The daily run
 
-At `server.daily_at` (07:30 by default) the server does four things in order:
+At `server.daily_at` (07:30 by default) the server does five things in order:
 
 1. Fetches the public lists under `sources` and the employer boards under `boards`. The same posting
    from several sources becomes one entry. If any source fails to load, no posting is marked closed
    that day.
-2. Carries over unfinished jobs from the last `carry_days` days. They are shown apart from the new
-   picks.
-3. Picks `daily_count` new jobs, as described below.
-4. Reads each picked job's application form where it can, and drafts answers to the written
-   questions.
+2. Takes closed postings off your list, as described under "Your list" below.
+3. Ranks the jobs still waiting, as of that day.
+4. Picks up to `daily_count` new jobs, as described under "Picking", and ranks the list again with
+   them.
+5. Reads each new job's application form where it can, and drafts answers to the written questions
+   of the best `queue_size` jobs on the list.
 
 If the PC was off at that time, the run starts when the server is next up, and it retries every hour
-until the day has a list.
+until one gets through.
+
+## Your list
+
+There is one list, and it runs on from day to day. A job stays on it until you apply or skip, so a
+day or a week without applying loses nothing. A job leaves by itself only when:
+
+- its posting has closed: the job board says so when asked, which happens once a day
+- the site can't be asked and the feed it came from stopped listing it two days ago
+- its application deadline has passed (not for a job you added yourself)
+
+Each morning every waiting job is scored again with the same points a new posting is picked by:
+the points from `scoring`, the fit to your resume and the Claude screen it was given. Two of those
+change with the date. The points for being new start at `recency_max` (40) and halve every
+`recency_half_life_days` (7), because most applications arrive in a posting's first days: 27 at four
+days, 20 at a week, 10 at two weeks, 2 at a month. Past `filters.stale_after_days` (21) a posting
+also loses `recency_stale_per_week` (2) points for each further week. And a deadline within a week
+adds 10. So a posting sinks as it waits, newer ones rise past it, and one about to close comes back
+up. A job you added yourself from Postings comes first whatever its points. A waiting job that was
+never screened by Claude (it was picked on a day the screens ran out) is screened, so it is not
+ranked as if it had no fit.
+
+The dashboard shows the best `daily_count` as Up next and the rest after them, in order. "Where it
+ranks" on a job lists its points.
 
 ## Picking
 
@@ -50,8 +74,9 @@ list, or was ruled out before, is not considered again. Neither is the same role
 link: the same company and title in the same town, whatever term or year the title adds.
 
 The top `fit.shortlist` postings (80, at most two per company) are checked live. Closed ones are
-dropped. Companies in their cooldown go to the back of the queue, and postings outside Canada get
-the same share of the shortlist as `max_outside_canada_per_day` gives them of the day's picks.
+dropped. A company that already has `max_per_company` jobs waiting on your list is left out,
+companies in their cooldown go to the back of the queue, and postings outside Canada get the same
+share of the shortlist as `max_outside_canada_per_day` gives them of the day's picks.
 
 ### 2. Read the posting and check fit
 
@@ -113,21 +138,26 @@ The server then checks the quotes itself:
 A fit under `screen.min_fit` (30) rules the posting out. Scores map to the labels on the dashboard:
 strong (75 and up), good (55), stretch (35) and long shot. Results are cached, so a posting is
 screened once unless your resume or notes change, and `screen.top` counts only the postings that
-have not been screened before.
+have not been screened before. No screen is spent on a posting that could not get onto your list
+that day even with a perfect fit.
 
 ### 4. Pick
 
-Jobs are taken in order of total score, with these limits:
+Up to `daily_count` jobs a day are taken in order of total score, with these limits:
 
-- `max_per_company` jobs per company (1)
+- `max_per_company` jobs per company waiting on the list (1)
 - `max_reach_per_day` stretch roles (2)
 - `max_outside_canada_per_day` jobs outside Canada (1)
 - companies you have had on a list in the last `company_cooldown_days` (30) are only used when there
   are not enough others
 - a posting older than `filters.stale_after_days` (21) is only picked if its screened fit is good or
   strong
+- once `queue_size` jobs (30) are waiting, a new posting has to score higher than the last of the
+  best 30. A strong new posting always gets in, and the days you don't apply don't bury the list
+  under weaker ones. A posting passed over this way is not ruled out: it is considered again the
+  next day. "Add 1, 3 or 5 more" on the dashboard skips this test.
 
-`.\ja explain N` prints every point and quote behind pick N.
+`.\ja explain N` prints every point and quote behind job N on your list.
 
 ## How quotes are checked
 

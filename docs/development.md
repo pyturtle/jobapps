@@ -31,7 +31,7 @@ serves as they are. The extension zip is built on each download. It carries a fi
 jobapps/
   cli.py         the ja commands
   server.py      dashboard, API and the daily scheduler
-  pipeline.py    the daily run: fetch, rank, check fit, screen, pick
+  pipeline.py    the daily run: fetch, close and rank your list, then rank, check fit, screen and pick new postings
   sources.py     readers for the public lists and employer boards
   picker.py      filtering and scoring from config.yaml
   fit.py         rule-outs and skill scoring, no model
@@ -47,7 +47,7 @@ jobapps/
   filler.js      finds and fills fields on a page; shared by the extension and ja apply
   filler.py      ja apply: fills forms in a browser on the PC with Playwright
   records.py     the Postings and History pages
-  report.py      the daily HTML report
+  report.py      the HTML report of your list
   llm.py         the only module that calls Claude
   net.py         HTTP helpers with retries
   db.py          the SQLite schema and queries

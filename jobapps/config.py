@@ -25,9 +25,7 @@ NOTES_DIR = DATA_DIR / "notes"   # the last copy of each page listed under `note
 # Built-in defaults; config.yaml overrides any of these keys.
 DEFAULTS: dict[str, Any] = {
     "daily_count": 10,
-    "carry_over": True,
-    "carry_days": 3,
-    "carry_max": 5,
+    "queue_size": 30,
     "company_cooldown_days": 30,
     "max_per_company": 1,
     "sources": [],
@@ -45,8 +43,10 @@ DEFAULTS: dict[str, Any] = {
         "exclude_companies": [],
     },
     "scoring": {
-        "recency_max": 30,
+        "recency_max": 40,
+        "recency_half_life_days": 7,   # 0 = the older straight line, `recency_per_day` off for each day
         "recency_per_day": 1,
+        "recency_stale_per_week": 2,   # past filters.stale_after_days, this many points off for each further week
         "ats": {},
         "categories": {},
         "terms": {},
@@ -72,6 +72,9 @@ DEFAULTS: dict[str, Any] = {
     "server": {"port": 8765, "daily_at": "07:30", "tailscale_https_port": 8443, "allowed_logins": [], "allowed_hosts": []},
     "browser": {"channel": "msedge"},
     "notes": [],   # files on this PC or pages on the web, read with background.md (jobapps/notes.py)
+    # jobapps/hackathons.py. min_size: people at its last edition, or signed up for this one, for it to be on the list
+    # ahead_days: how far ahead a big one that isn't listed yet is shown as expected (0 = never)
+    "hackathons": {"enabled": True, "places": [], "sources": [], "skip": [], "min_size": 300, "always": [], "ahead_days": 150},
 }
 
 

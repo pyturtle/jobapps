@@ -12,7 +12,7 @@ def test_schedule_waits_for_daily_time():
     assert not due and nxt == datetime(2026, 10, 26, 7, 30)
 
 
-def test_schedule_runs_once_then_retries_hourly_until_a_list_exists():
+def test_schedule_runs_once_then_retries_hourly_until_the_list_is_updated():
     due, _ = schedule_decision(datetime(2026, 10, 26, 7, 31), AT, False, None)
     assert due
     due, nxt = schedule_decision(datetime(2026, 10, 26, 8, 0), AT, False, datetime(2026, 10, 26, 7, 31))
@@ -135,17 +135,29 @@ def test_any_failure_of_a_model_call_is_one_kind_of_error(monkeypatch):
     assert llm.STATUS["failures"] == 1 and "claude.exe" in llm.STATUS["last_error"]
 
 
-def test_earlier_days_stay_visible(tmp_path):
+def test_the_list_runs_on_from_day_to_day(tmp_path):
     conn = db.connect(tmp_path / "jobapps.db")
-    db.add_to_batch(conn, "2026-10-24", ["a", "b"])
-    db.add_to_batch(conn, "2026-10-25", ["c", "d", "e"])
+    db.add_to_list(conn, "2026-10-24", ["a", "b"])
+    db.add_to_list(conn, "2026-10-25", ["c", "d", "e"])
+    db.add_to_list(conn, "2026-10-25", ["f"], how="added")
     db.set_status(conn, "a", "applied")
     db.set_status(conn, "d", "skipped")
+    today = db.now()[:10]
     assert db.days(conn) == [
-        {"date": "2026-10-25", "total": 3, "done": 1, "applied": 0},
-        {"date": "2026-10-24", "total": 2, "done": 1, "applied": 1},
+        {"date": today, "joined": 0, "applied": 1, "skipped": 1},
+        {"date": "2026-10-25", "joined": 4, "applied": 0, "skipped": 0},
+        {"date": "2026-10-24", "joined": 2, "applied": 0, "skipped": 0},
     ]
-    # before the 26th's list is built, its view shows what's still open, oldest first
-    rows = db.unfinished(conn, "2026-10-26")
-    assert [(r["position"], r["job_id"], r["first_assigned"]) for r in rows] == \
-        [(1, "b", "2026-10-24"), (2, "c", "2026-10-25"), (3, "e", "2026-10-25")]
+    # everything not finished is waiting, whichever day it came; before a ranking, the newest first
+    rows = db.queue(conn)
+    assert [(r["position"], r["job_id"], r["first_assigned"], r["how"]) for r in rows] == \
+        [(1, "c", "2026-10-25", "picked"), (2, "e", "2026-10-25", "picked"), (3, "f", "2026-10-25", "added"),
+         (4, "b", "2026-10-24", "picked")]
+    db.set_queue(conn, [("b", 90, {"verdict": "good"}), ("f", 70, {}), ("e", 60, {})])   # c: not ranked yet
+    assert [(r["position"], r["job_id"], r["score"]) for r in db.queue(conn)] == [(1, "b", 90), (2, "f", 70), (3, "e", 60), (4, "c", None)]
+    assert db.ranking(conn, "b") == {"score": 90, "verdict": "good"} and db.ranking(conn, "c") is None
+    assert [(r["job_id"], r["status"]) for r in db.finished_on(conn, today)] in ([("d", "skipped"), ("a", "applied")],
+                                                                                  [("a", "applied"), ("d", "skipped")])
+    assert db.on_list(conn, "b", today) and db.on_list(conn, "a", today)       # applied today: its last pages still count
+    assert not db.on_list(conn, "a", "2026-10-27") and not db.on_list(conn, "never-listed", today)
+    assert db.picked_on(conn, "2026-10-25") == ["c", "d", "e"]                  # not the one you added yourself
