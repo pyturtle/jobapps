@@ -22,7 +22,9 @@ sync_api = pytest.importorskip("playwright.sync_api")
 from jobapps import server  # noqa: E402
 
 BOARD = "https://boards.greenhouse.io"
-VALUES = {"first name": "Ada", "last name": "Lovelace", "email": "ada@example.com"}
+VALUES = {"first name": "Ada", "last name": "Lovelace", "email": "ada@example.com",
+          "phone": "416 555 0100", "school": "Lakeshore University", "degree": "BSc Computer Science",
+          "graduation year": "2028", "linkedin": "https://example.com/ada", "github": "https://example.com/ada-gh"}
 
 
 class Fake:
@@ -239,6 +241,19 @@ def test_drafting_runs_in_the_background_while_the_page_fills(browser):
     assert FAKE.paths("POST").count("/api/ext/draft") == 1  # and didn't ask for the same answer twice
     page.close()
 
+
+
+def test_a_draft_that_lands_while_the_page_is_still_filling_is_typed_in(browser):
+    # Each text box takes about half a second, so nine of them outlast a quick draft: it lands while the fill is
+    # still on its way to the essay box. That box used to be marked "no draft yet" and never filled.
+    names = ("Phone", "School", "Degree", "Graduation year", "LinkedIn", "GitHub")
+    boxes = "".join(f'<label>{n} <input name="{n.lower().replace(" ", "_")}"></label>' for n in names)
+    html = FORM.format(extra=boxes + '<label>Why us? <textarea name="why"></textarea></label>')
+    page = open_page(browser, "/acme/jobs/3", html, draft_seconds=0.3)
+    assert wait_until(lambda: page.input_value("[name=github]") == "https://example.com/ada-gh"), "the page wasn't filled"
+    assert wait_until(lambda: page.input_value("[name=why]") == "A drafted answer to why us?", seconds=15)
+    assert FAKE.paths("POST").count("/api/ext/draft") == 1  # typed in from the first draft, not asked for again
+    page.close()
 
 LATE = """<script>
   setTimeout(() => {

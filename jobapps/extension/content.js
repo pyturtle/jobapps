@@ -752,6 +752,9 @@
           draftError = 'Drafting stopped because your server restarted. Press Fill again.';
         }
         // Plan these fields again: the answers are in now (a box you typed in meanwhile keeps your text).
+        // A fill still running would reach these boxes after this, find nothing being drafted and mark them
+        // "no draft yet" for good, so let it finish first.
+        while (busy) await sleep(200);
         for (const id of drafting) { handled.delete(id); assisted.delete(id); }
         drafting.clear();
         render();

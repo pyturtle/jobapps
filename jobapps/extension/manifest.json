@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "JobApps Autofill",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "description": "Fills job applications with the answers on your JobApps home server. Never submits for you.",
   "permissions": [
     "activeTab",
